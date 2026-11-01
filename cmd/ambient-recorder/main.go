@@ -6,7 +6,7 @@ import (
 	"os"
 
 	"github.com/alexgorbatchev/ambient-recorder-cli/internal/homepath"
-	cobrahelptree "github.com/alexgorbatchev/cobra-help-tree/v3"
+	cobrahelptree "github.com/alexgorbatchev/cobra-help-tree/v4"
 )
 
 var version = "dev"

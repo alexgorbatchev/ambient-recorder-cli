@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/alexgorbatchev/ambient-recorder-cli/internal/serviceinfo"
-	cobrahelptree "github.com/alexgorbatchev/cobra-help-tree/v3"
+	cobrahelptree "github.com/alexgorbatchev/cobra-help-tree/v4"
 	"github.com/spf13/cobra"
 )
 

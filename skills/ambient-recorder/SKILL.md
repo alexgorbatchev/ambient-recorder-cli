@@ -4,7 +4,7 @@ description: Use when operating ambient-recorder to record audio, configure micr
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-01 22:02
-  last_modified: 2026-10-29 15:31
+  last_modified: 2026-11-01 12:30
   status: current
 ---
 
@@ -76,7 +76,7 @@ Use `--help` on any command for help. Domain leaf commands and `skill` accept ze
 
 ## Environment and output
 
-- `AGENT`: trimmed, case-insensitive 1, true, or yes enables agent mode. Unset, 0, or another value uses human mode. Agent help starts with the skill-reading alert and uses untruncated compact key/value and bullet output. Human help uses aligned trees clipped to the detected terminal width, with an 80-column fallback. `skill`, raw version output, shell scripts, and launchd XML have identical contracts in both modes.
+- `AGENT`: trimmed, case-insensitive 1, true, or yes enables agent mode. Unset, 0, or another value uses human mode. Agent help starts with the skill-reading alert and uses untruncated compact key/value and bullet output. Human help uses aligned trees wrapped to the detected terminal width, with an 80-column fallback, and is never truncated. `skill`, raw version output, shell scripts, and launchd XML have identical contracts in both modes.
 - `COLUMNS`: a positive integer overrides human help width; otherwise detect stdout terminal width.
 - `XDG_CONFIG_HOME`: absolute configuration base; defaults to `$HOME/.config`. Load `ambient-recorder/config.toml` beneath it. A missing implicit default file uses defaults for recording and service configuration; config print-file exits 1 when that file is absent.
 - `XDG_DATA_HOME`: absolute data base; defaults to `$HOME/.local/share`. Default output is its `ambient-recorder` subdirectory.
