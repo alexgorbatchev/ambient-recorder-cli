@@ -26,7 +26,7 @@ run *args: build
 run-ai *args: build
     AGENT=1 bin/ambient-recorder {{ args }}
 
-# Build, sign, and replace the ambient-recorder payload used by the dotfiles shim.
+# Build, sign, and register a protected ambient-recorder development override.
 dev-bootstrap $dotfiles_dir=(env("HOME") / ".dotfiles"):
     revision="$(git rev-parse --short HEAD)" && just --set version "999.0.0-dev.$revision" build
     codesign --force --sign - bin/ambient-recorder
@@ -43,6 +43,9 @@ vet: native
 lint: vet
     go mod tidy -diff
     test -z "$(gofmt -l cmd internal)"
+
+test-bootstrap:
+    bun test ./scripts/devBootstrap.test.ts
 
 check: lint test build
 

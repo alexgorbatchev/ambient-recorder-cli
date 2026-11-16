@@ -14,6 +14,12 @@ RECORDER_VERSION=1.0.0 just release
 build. `just release` also ad-hoc signs, verifies and packages the native Mac
 architecture. It does not publish. Compiler outputs belong in `bin/`.
 
+`just dev-bootstrap [dotfiles-directory]` signs and registers a protected local
+build through `dotfiles tool dev use` (default project: `~/.dotfiles`). It requires
+a dotfiles CLI with development override support; release payloads are preserved.
+Use `dotfiles tool dev off ambient-recorder` in that project to resume managed
+releases. `just test-bootstrap` runs the portable Bun bootstrap script tests.
+
 ## Required grounding
 
 - For documentation organization and maintenance, follow

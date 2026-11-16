@@ -1,6 +1,6 @@
 ---
 created_on: 2026-09-30 12:30
-last_modified: 2026-10-29 15:35
+last_modified: 2026-11-15 17:30
 status: current
 ---
 
@@ -20,6 +20,8 @@ just run-ai recording start --help
 ```
 
 `bin/ambient-recorder` includes an embedded Info.plist with microphone and audio-capture usage descriptions. Use `just build` to preserve that metadata and the deployment target. Tests compile native helpers with Apple's compiler and run under the race detector; hardware capture requires explicit opt-in. Test directories are allocated under the module's `.tmp` using `internal/testdir` and remain after tests for inspection, including compiled decoder helpers. The justfile sets TMPDIR to `.tmp` and uses Go's `-work` flag to retain compiler intermediates. `.tmp` also stores dependencies and intermediate artifacts and is ignored by Git.
+
+For a protected local install, run `just dev-bootstrap`, or pass the target dotfiles project directory. The recipe builds and signs the executable, then registers it with `dotfiles tool dev use ambient-recorder`. Dotfiles copies the executable into its configured development store and preserves it during maintenance. Update dotfiles first if its CLI lacks `tool dev use`. Run `dotfiles tool dev off ambient-recorder` from that project to return to managed releases. Portable script checks run with `just test-bootstrap`; native build and signing still require macOS.
 
 ## Runtime Design
 
