@@ -28,7 +28,7 @@ run-ai *args: build
 
 # Build, sign, and register a protected ambient-recorder development override.
 dev-bootstrap $dotfiles_dir=(env("HOME") / ".dotfiles"):
-    revision="$(git rev-parse --short HEAD)" && just --set version "999.0.0-dev.$revision" build
+    base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)" && revision="$(git rev-parse --short HEAD)" && just --set version "999.0.0-dev--${base#v}+$revision" build
     codesign --force --sign - bin/ambient-recorder
     codesign --verify --strict bin/ambient-recorder
     bun run scripts/devBootstrap.ts
