@@ -9,7 +9,11 @@ use std::path::PathBuf;
 pub const SKILL: &str = include_str!("../skills/ambient-recorder/SKILL.md");
 pub fn help_options() -> HelpOptions {
     HelpOptions {
-        skill: Some(SKILL.into()),
+        disable_completion: true,
+        skill: Some(
+            cli_command_kit::SkillSource::new("alexgorbatchev/ambient-recorder-cli-rust", "main")
+                .expect("the fixed skill source names a GitHub repository"),
+        ),
         tree: TreeOptions {
             terminal_width: Some(match cli_command_kit::terminal_width() {
                 0 => 80,

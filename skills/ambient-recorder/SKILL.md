@@ -4,9 +4,13 @@ description: Use when operating ambient-recorder to record local audio, configur
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-14 18:33
-  last_modified: 2026-11-22 14:18
+  last_modified: 2026-11-29 10:02
   status: current
 ---
+
+## Install the skill
+
+Run `ambient-recorder skill install <dir>` to fetch the configured skill and its companion files using Git. It creates missing parent directories, rejects an existing `<dir>/ambient-recorder`, and prints `installed: <path>` on success. Run `ambient-recorder help skill install` for argument help.
 
 ## Recording workflow
 

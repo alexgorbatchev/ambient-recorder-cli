@@ -30,6 +30,25 @@ impl std::io::Write for Log {
         Ok(())
     }
 }
+struct RestoreStorage {
+    log: Log,
+    obstruction: Option<PathBuf>,
+}
+
+impl std::io::Write for RestoreStorage {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.log.write(bytes)?;
+        if self.obstruction.is_some() && messages(&self.log).contains("Audio storage unavailable") {
+            std::fs::remove_file(self.obstruction.take().unwrap())?;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.log.flush()
+    }
+}
+
 enum Read {
     Empty,
     Frames(usize, f64),
@@ -353,14 +372,6 @@ fn storage_recovery_replays_pending_pcm_and_cancelled_failure_retains_error() {
             .join(chrono::Local::now().year().to_string());
         std::fs::create_dir_all(year.parent().unwrap()).unwrap();
         std::fs::write(&year, b"controlled obstruction").unwrap();
-        let cleanup = if recover {
-            Some(std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(25));
-                std::fs::remove_file(year).unwrap();
-            }))
-        } else {
-            None
-        };
         let mut backend = BackendFixture::new(
             &token,
             vec![Plan::new(if recover {
@@ -370,9 +381,12 @@ fn storage_recovery_replays_pending_pcm_and_cancelled_failure_retains_error() {
             })],
         );
         let log = Log::default();
-        let result = run(&mut backend, cfg, Some(Box::new(log.clone())), &token);
-        if let Some(thread) = cleanup {
-            thread.join().unwrap();
+        let output = RestoreStorage {
+            log: log.clone(),
+            obstruction: recover.then_some(year),
+        };
+        let result = run(&mut backend, cfg, Some(Box::new(output)), &token);
+        if recover {
             result.unwrap();
             assert!(messages(&log).contains("Recording segment opened"));
         } else {

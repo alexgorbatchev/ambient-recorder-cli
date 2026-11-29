@@ -52,7 +52,15 @@ where
         return Ok(None);
     }
     if matches.subcommand_name() == Some("skill") {
-        out.write_all(cli::SKILL.as_bytes())?;
+        if matches
+            .subcommand_matches("skill")
+            .and_then(|skill| skill.subcommand_name())
+            == Some("install")
+        {
+            cli_command_kit::write_skill(&command, &matches, &cli::help_options(), &mut &mut *out)?;
+        } else {
+            out.write_all(cli::SKILL.as_bytes())?;
+        }
         return Ok(None);
     }
     let mut current = &matches;
