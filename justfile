@@ -3,6 +3,13 @@ mod ambient_recorder 'crates/ambient-recorder/justfile'
 default:
     @just --list
 
+# Prepare development dependencies
+setup:
+    rustup component add clippy rustfmt llvm-tools-preview
+    command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
+    just native-deps
+    cargo fetch --locked
+
 native-deps:
     just ambient_recorder native-deps
 
@@ -11,6 +18,18 @@ build:
     mkdir -p bin
     cp target/release/ambient-recorder bin/ambient-recorder
     if test "$(uname -s)" = Darwin; then codesign --force --sign - bin/ambient-recorder && codesign --verify --strict bin/ambient-recorder; fi
+
+# Build, sign, verify and package the native macOS architecture as a release archive.
+package version: build
+    bash scripts/package-release.sh "{{ version }}"
+
+# Build, sign, and register an ambient-recorder development override.
+dev-bootstrap $dotfiles_dir=(env("HOME") / ".dotfiles"):
+    base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)" && revision="$(git rev-parse --short HEAD)" && RECORDER_VERSION="999.0.0-dev--${base#v}+$revision" just build
+    bun run scripts/devBootstrap.ts
+
+test-bootstrap:
+    bun test ./scripts/devBootstrap.test.ts
 
 [private]
 _test:

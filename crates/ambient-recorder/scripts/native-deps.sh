@@ -3,6 +3,9 @@ set -euo pipefail
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
 native_dir="$project_dir/.cache/native"
 mkdir -p "$native_dir"
+if [[ "$(uname -s)" == Darwin ]]; then
+  export MACOSX_DEPLOYMENT_TARGET=14.2
+fi
 build_component() {
   local component="$1" version="$2" checksum="$3"
   local archive="$component-$version.tar.gz"
