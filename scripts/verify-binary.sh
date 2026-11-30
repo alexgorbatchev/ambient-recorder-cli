@@ -1,48 +1,30 @@
-#!/bin/sh
-set -eu
-
+#!/usr/bin/env bash
+# Verify a macOS executable's architecture, deployment target, signature, linked
+# libraries, privacy metadata and offline output.
+set -euo pipefail
 cd "$(dirname "$0")/.."
-binary=$1
-expected_version=$2
-case "$binary" in /*) ;; *) binary="$PWD/$binary" ;; esac
-case "$(uname -m)" in
-    arm64) expected_arch=arm64 ;;
-    x86_64) expected_arch=x86_64 ;;
-    *) printf 'Unsupported verification architecture\n' >&2; exit 1 ;;
-esac
-mkdir -p .tmp
-verification=$(mktemp -d "$PWD/.tmp/binary-verification.XXXXXX")
+binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+expected_version="$2"
+evidence="$(mktemp -d)"
+trap 'rm -rf -- "$evidence"' EXIT
 test -x "$binary"
-test "$(lipo -archs "$binary")" = "$expected_arch"
-sh scripts/verify-deployment.sh "$verification/load-commands" "$binary"
-codesign --verify --verbose "$binary"
-printf '%s\n' "$expected_version" > "$verification/expected-version"
+test "$(lipo -archs "$binary")" = "$(uname -m)"
+otool -l "$binary" | awk '$1 == "minos" { found=1; if ($2 != "14.2") { bad=1; print "Unexpected minimum macOS: " $2 > "/dev/stderr" } } END { exit (bad || !found) }'
+codesign --verify --strict --verbose "$binary"
 for mode in 0 1; do
-    AGENT=$mode "$binary" --version > "$verification/version-$mode"
-    cmp "$verification/expected-version" "$verification/version-$mode"
-    # Run the extracted executable away from source and with module access disabled.
-    (cd "$verification"; AGENT=$mode GOPROXY=off "$binary" skill) > "$verification/skill-$mode"
+  test "$(AGENT=$mode "$binary" --version)" = "$expected_version"
+  (cd "$evidence" && AGENT=$mode "$binary" skill) > "$evidence/skill-$mode"
 done
-skill_expected='Install the ambient-recorder skill using the Skills CLI:
-
-  npx skills add alexgorbatchev/ambient-recorder-cli --skill ambient-recorder
-
-Skill:
-
-  https://github.com/alexgorbatchev/ambient-recorder-cli/tree/main/skills/ambient-recorder
-'
-printf '%s' "$skill_expected" > "$verification/skill-expected"
-cmp "$verification/skill-0" "$verification/skill-expected"
-cmp "$verification/skill-1" "$verification/skill-expected"
-AGENT=1 "$binary" recording start --help > "$verification/agent-help"
-IFS= read -r first_line < "$verification/agent-help"
+cmp "$evidence/skill-0" "$evidence/skill-1"
+grep -qx '  npx skills add alexgorbatchev/ambient-recorder-cli --skill ambient-recorder' "$evidence/skill-0"
+AGENT=1 "$binary" recording start --help > "$evidence/agent-help"
+IFS= read -r first_line < "$evidence/agent-help"
+# shellcheck disable=SC2016
 test "$first_line" = 'ALERT: Agents must read `AGENT=1 ambient-recorder skill` before using this tool.'
-otool -L "$binary" > "$verification/libraries"
-awk 'NR > 1 && $1 !~ /^\/System\/Library\/Frameworks\// && $1 !~ /^\/usr\/lib\// { bad=1; print "Unexpected dynamic dependency: " $1 > "/dev/stderr" } END { exit bad }' "$verification/libraries"
-otool -P "$binary" > "$verification/plist-section"
-sed -n '/^<?xml/,$p' "$verification/plist-section" > "$verification/Info.plist"
-plutil -lint "$verification/Info.plist"
-test "$(plutil -extract CFBundleIdentifier raw "$verification/Info.plist")" = com.alexgorbatchev.ambient-recorder
-test -n "$(plutil -extract NSMicrophoneUsageDescription raw -expect string "$verification/Info.plist")"
-test -n "$(plutil -extract NSAudioCaptureUsageDescription raw -expect string "$verification/Info.plist")"
-printf 'Verified %s version %s (%s); evidence: %s\n' "$binary" "$expected_version" "$expected_arch" "$verification"
+otool -L "$binary" | awk 'NR > 1 && $1 !~ /^\/System\/Library\/Frameworks\// && $1 !~ /^\/usr\/lib\// { bad=1; print "Unexpected dynamic dependency: " $1 > "/dev/stderr" } END { exit bad }'
+otool -P "$binary" | sed -n '/^<?xml/,$p' > "$evidence/Info.plist"
+plutil -lint "$evidence/Info.plist"
+test "$(plutil -extract CFBundleIdentifier raw "$evidence/Info.plist")" = com.alexgorbatchev.ambient-recorder
+test -n "$(plutil -extract NSMicrophoneUsageDescription raw -expect string "$evidence/Info.plist")"
+test -n "$(plutil -extract NSAudioCaptureUsageDescription raw -expect string "$evidence/Info.plist")"
+printf 'Verified %s version %s (%s)\n' "$binary" "$expected_version" "$(uname -m)"

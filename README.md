@@ -37,18 +37,22 @@
 
 Download the prebuilt binary for your Mac from [GitHub Releases](https://github.com/alexgorbatchev/ambient-recorder-cli/releases). Use `arm64` for Apple Silicon or `amd64` for Intel. Each archive includes the executable, configuration example, usage reference and component licenses.
 
-For Apple Silicon, download version 1.5.0, verify its checksum and put the executable on your PATH:
+For Apple Silicon, download version 1.6.0, verify its checksum and put the executable on your PATH:
 
 ```sh
-curl --fail --location --remote-name https://github.com/alexgorbatchev/ambient-recorder-cli/releases/download/v1.5.0/ambient-recorder_1.5.0_darwin_arm64.tar.gz
-curl --fail --location --remote-name https://github.com/alexgorbatchev/ambient-recorder-cli/releases/download/v1.5.0/checksums.txt
-awk '$2 == "ambient-recorder_1.5.0_darwin_arm64.tar.gz"' checksums.txt | shasum -a 256 -c -
-tar -xzf ambient-recorder_1.5.0_darwin_arm64.tar.gz
+curl --fail --location --remote-name https://github.com/alexgorbatchev/ambient-recorder-cli/releases/download/v1.6.0/ambient-recorder_1.6.0_darwin_arm64.tar.gz
+curl --fail --location --remote-name https://github.com/alexgorbatchev/ambient-recorder-cli/releases/download/v1.6.0/checksums.txt
+awk '$2 == "ambient-recorder_1.6.0_darwin_arm64.tar.gz"' checksums.txt | shasum -a 256 -c -
+tar -xzf ambient-recorder_1.6.0_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 ambient-recorder "$HOME/.local/bin/ambient-recorder"
 ```
 
 Replace `arm64` with `amd64` in the download, checksum filter and extraction commands for Intel. Preserve the accompanying notices and license texts when redistributing. Add `$HOME/.local/bin` to PATH if it is not already there. Executables are ad-hoc signed and are not Developer ID signed or notarized.
+
+To upgrade an installed background service, replace the executable and run `ambient-recorder service restart`. Existing configuration, recordings, diagnostics and service files are used unchanged. macOS can ask again for microphone and system audio permission after the executable changes.
+
+The last Go implementation is on the `go-legacy` branch.
 
 # Setup
 
@@ -129,7 +133,7 @@ ambient-recorder --config "$HOME/recorder.toml" config init
 ambient-recorder --config "$HOME/recorder.toml" recording start
 ```
 
-Use `ambient-recorder config print-file` to print the path of the selected configuration file, or the default file when `--config` is omitted. It checks existence without parsing TOML; a missing file leaves stdout empty and exits 1. Use `ambient-recorder recording print-dir` to print the configured/default recording directory, and `ambient-recorder recording print-file` to print the currently open recording file. These commands print only the path and a newline in both output modes, with your home directory shown as `~`.
+Use `ambient-recorder config print-file` to print the path of the selected configuration file, or the default file when `--config` is omitted. It checks existence without parsing TOML; a missing file leaves stdout empty and exits 1. Use `ambient-recorder recording print-dir` to print the configured/default recording directory, and `ambient-recorder recording print-file` to print every currently open recording file, one per line. These commands print only paths and newlines in both output modes, with your home directory shown as `~`.
 
 Edit the generated TOML file to set preferences:
 

@@ -1,62 +1,67 @@
-set dotenv-load := false
-
-# Apply the deployment target to every CGO object, including runtime/cgo.
-export MACOSX_DEPLOYMENT_TARGET := "14.2"
-export CGO_CFLAGS := env("CGO_CFLAGS", "-O2 -g") + " -mmacosx-version-min=14.2"
-export CGO_LDFLAGS := env("CGO_LDFLAGS", "-O2 -g") + " -mmacosx-version-min=14.2"
-export TMPDIR := justfile_directory() + "/.tmp"
-
-version := env("RECORDER_VERSION", "dev")
-link_flags := "-X main.version=" + version + " -extldflags=-Wl,-sectcreate,__TEXT,__info_plist," + justfile_directory() + "/internal/capture/Info.plist"
+mod ambient_recorder 'crates/ambient-recorder/justfile'
 
 default:
     @just --list
 
-native:
-    mkdir -p .tmp
-    sh scripts/build-native.sh
+# Prepare development dependencies
+setup:
+    rustup component add clippy rustfmt llvm-tools-preview
+    command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
+    just native-deps
+    cargo fetch --locked
 
-build: native
+native-deps:
+    just ambient_recorder native-deps
+
+build:
+    bash scripts/cargo.sh build --package ambient-recorder-cli --release --bin ambient-recorder
     mkdir -p bin
-    go build -work -trimpath -ldflags={{ quote(link_flags) }} -o bin/ambient-recorder ./cmd/ambient-recorder
+    cp target/release/ambient-recorder bin/ambient-recorder
+    if test "$(uname -s)" = Darwin; then codesign --force --sign - bin/ambient-recorder && codesign --verify --strict bin/ambient-recorder; fi
 
-run *args: build
-    bin/ambient-recorder {{ args }}
+# Build, sign, verify and package the native macOS architecture as a release archive.
+package version: build
+    bash scripts/package-release.sh "{{ version }}"
 
-run-ai *args: build
-    AGENT=1 bin/ambient-recorder {{ args }}
-
-# Build, sign, and register a protected ambient-recorder development override.
+# Build, sign, and register an ambient-recorder development override.
 dev-bootstrap $dotfiles_dir=(env("HOME") / ".dotfiles"):
-    base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)" && revision="$(git rev-parse --short HEAD)" && just --set version "999.0.0-dev--${base#v}+$revision" build
-    codesign --force --sign - bin/ambient-recorder
-    codesign --verify --strict bin/ambient-recorder
+    base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0.0.0)" && revision="$(git rev-parse --short HEAD)" && RECORDER_VERSION="999.0.0-dev--${base#v}+$revision" just build
     bun run scripts/devBootstrap.ts
-
-test: native
-    mkdir -p .tmp
-    go test -work -race ./...
-
-vet: native
-    go vet -work ./...
-
-lint: vet
-    go mod tidy -diff
-    test -z "$(gofmt -l cmd internal)"
 
 test-bootstrap:
     bun test ./scripts/devBootstrap.test.ts
 
-check: lint test build
+[private]
+_test:
+    bash scripts/cargo.sh test --package ambient-recorder-cli --all-targets
 
-# Build, verify, and package the native architecture. Set RECORDER_VERSION=X.Y.Z.
-release: check
-    codesign --force --sign - bin/ambient-recorder
-    sh scripts/package-release.sh
+[private]
+_lint:
+    bash scripts/cargo.sh clippy --package ambient-recorder-cli --all-targets -- -D warnings
 
-# Prepare dependencies and generated assets for local development
-setup:
-    test "$(uname -s)" = Darwin || { echo "ambient-recorder development requires macOS and Xcode command-line tools" >&2; exit 1; }
+[private]
+_fmt:
+    cargo fmt --package ambient-recorder-cli -- --check
+
+# Report this CLI package separately from its internal crate.
+coverage:
     mkdir -p .tmp
-    go mod download
-    just native
+    bash scripts/cargo.sh llvm-cov --package ambient-recorder-cli --exclude-from-report ambient-recorder --all-targets --fail-under-lines 90 --fail-under-functions 90 --json --output-path .tmp/coverage-final.json
+
+check: _fmt _lint _test coverage
+    just ambient_recorder check
+
+run *args:
+    bash scripts/cargo.sh run --package ambient-recorder-cli --bin ambient-recorder -- {{ args }}
+
+run-ai *args:
+    AGENT=1 bash scripts/cargo.sh run --package ambient-recorder-cli --bin ambient-recorder -- {{ args }}
+
+test: _test
+    just ambient_recorder test
+
+lint: _lint
+    just ambient_recorder lint
+
+fmt: _fmt
+    just ambient_recorder fmt-check

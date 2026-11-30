@@ -1,118 +1,48 @@
-# Working on ambient-recorder
+---
+created_on: 2026-10-14 19:05
+last_modified: 2026-11-30 13:45
+status: current
+---
+
+# ambient-recorder
+
+This repository contains the Rust implementation of `ambient-recorder` (the last Go revision is on the `go-legacy` branch): the CLI and its internal `crates/ambient-recorder` package in one Cargo workspace for native capture, recording, private identity and service control.
 
 ## Commands
 
-```sh
-just build
-just check
-just run --help
-just run-ai recording start --help
-RECORDER_VERSION=1.0.0 just release
-```
+- Prepare dependencies: `just setup`.
+- Prepare native codecs: `just native-deps`.
+- Build: `just build`, producing `bin/ambient-recorder`.
+- Run: `just run <args>` or `just run-ai <args>`.
+- Test: `just test`.
+- Lint: `just lint`.
+- Format check: `just fmt`.
+- Complete gate: `just check`.
+- Package a verified macOS archive in `dist/`: `just package <version>`.
+- Register a signed local build with dotfiles: `just dev-bootstrap [dotfiles-directory]`; its script tests: `just test-bootstrap`.
 
-`just check` runs Go vet, module hygiene, formatting checks, race tests and a
-build. `just release` also ad-hoc signs, verifies and packages the native Mac
-architecture. It does not publish. Compiler outputs belong in `bin/`.
+Development requires Rust 1.98+, Cargo, just, a C compiler, libclang, pkg-config and make. Coverage requires cargo-llvm-cov and LLVM tools. Native codec preparation downloads checksum-verified Opus/libopusenc into `crates/ambient-recorder/.cache/native`. Tests supply controlled PCM and local service subprocesses; they require no microphone access. Preserve system temporary-directory defaults through Cargo wrappers so socket fixtures work from long checkout paths.
 
-`just dev-bootstrap [dotfiles-directory]` signs and registers a protected local
-build through `dotfiles tool dev use` (default project: `~/.dotfiles`). It requires
-a dotfiles CLI with development override support; release payloads are preserved.
-Use `dotfiles tool dev off ambient-recorder` in that project to resume managed
-releases. `just test-bootstrap` runs the portable Bun bootstrap script tests.
+## Contracts
 
-## Required grounding
+- Consult applicable skills before changes. Scope formatting to this package and its workspace members. External libraries resolve from pinned GitHub revisions.
+- `skill` prints the fixed install pointer in both modes; the binary never embeds `skills/ambient-recorder/SKILL.md`. Update that skill and its metadata with every command, flag, default, environment, output or side-effect change. Keep the live-tree interface test and generated help alerts complete.
+- Keep `config print-file` and `recording print-dir` to one path plus a newline in both modes; `recording print-file` lists every open source file, one per line, and rejects stale snapshots.
+- Route every path printed to stdout or stderr through `ambient_recorder::display`, which folds the home directory from `HOME` to `~` on whole segments. Daily diagnostics, command logs, plists, subprocess arguments and live identity keep absolute paths.
+- Preserve on-disk and wire formats across releases: source file names, `.recording.current` JSON, `.recording.lock` and segment `flock` ownership, `log.nljson` field names and order, the launchd plist, the private identity endpoint and its JSON. A newer executable must interoperate with a recorder or service file left by an older one.
+- Record each microphone channel and playback in separate mono files with a shared timestamp and rotation. Channels appearing mid-segment are padded from the group's start; disappearing channels stay silent until rotation.
+- Run `output.on_close_command` serially outside capture, once per nonempty file whose finalization succeeded, with literal arguments and a bounded process group. Shutdown waits for the queue while pulsing the watchdog.
+- Config keys match case-insensitively and unknown keys fail. `config.example.toml` documents every setting and must decode to the defaults.
+- Parse offline arguments and metadata before resolving paths or configuration. Explicit CLI overrides use Clap value provenance, so parser defaults never overwrite TOML.
+- Keep recording on its calling thread; native capture objects are not moved to Tokio's generic blocking pool. Separate Tokio workers service the private identity endpoint.
+- Preserve invalid UTF-8 diagnostic bytes while folding valid text spans.
+- Mac builds embed `Info.plist`, target macOS 14.2 and ad-hoc sign the final binary. Releases contain only macOS archives named `ambient-recorder_<version>_darwin_<arch>.tar.gz` plus `checksums.txt`. A cross-typecheck does not verify linking, TCC permission identity, capture or launchd runtime behavior.
+- Keep reusable audio/service implementation in `crates/ambient-recorder`. Its package coverage gate covers those sources; CLI coverage explicitly reports this package's sources.
 
-- For documentation organization and maintenance, follow
-  [documentation instructions](docs/agents.md).
-- Read all applicable skills in full before writing or modifying code. CLI work
-  requires cli-best-practices; Go work requires golang; documentation requires
-  docs-writer; commits require git-commit.
-- Inspect source, dependencies and applicable documentation before acting.
-  Verify external API and tool behavior against current upstream documentation.
-  Ground status claims in executed checks and retain their logs.
-- Prefer approved maintained libraries or native primitives. Use dependencies
-  as intended; do not add compatibility layers, stubs or surface imitations.
-- Search with `rg` or codegraph. Never use heredocs. Keep temporary files and
-  scripts in `.tmp`, retain them for inspection, and use `.workspaces` for
-  worktrees based on main. Default temporary scripts to Bun and TypeScript.
+## Boundaries
 
-## CLI and recording contracts
-
-- Keep the path commands named `config print-file`, `recording print-dir` and
-  `recording print-file`. Config and directory queries print one path plus a
-  newline in both modes; recording print-file lists every open source file on
-  its own line. `config print-file` reports the selected configuration file only
-  if it exists, without parsing its contents; a missing file means empty stdout
-  and a nonzero exit. `recording print-dir` reports the configured/default
-  recording directory. No open recording file means empty stdout and a nonzero
-  exit. Current-file inspection must reject stale state after recorder exit.
-- Route every path written to stdout or stderr, in both modes, through
-  `internal/homepath` so the home directory from `os.UserHomeDir` displays as
-  `~`, matching whole segments only. This covers command results, service
-  status, native diagnostics, errors, warnings and console logs. Fold for
-  display only: filesystem calls, subprocess arguments, plist content
-  (`service print` and installed plists), daily diagnostics and command logs
-  keep absolute paths.
-- Maintain the [usage reference](skills/ambient-recorder/SKILL.md) in the same
-  change as any command, argument, flag, default, environment, output or
-  side-effect change. Update `last_modified`; verify against the implementation
-  and pinned dependencies. The skill output and path tests,
-  `TestSkillOmitsNothing` (`SkillOmissions`) and
-  `TestSkillTablesMatchCommandTree` must pass.
-- Use Cobra and cobra-help-tree v3. Provide the `skill` command and agent-help
-  alert only through `HelpOptions.Skill`; keep the skill at
-  `skills/ambient-recorder/SKILL.md` and never embed it in the binary. Human help
-  must fit terminal width; agent help must start with the skill-reading alert
-  and retain untruncated details.
-- Record each microphone input channel into its own mono `mic-N` file and
-  computer playback into a separate mono `playback` file, automatically without
-  a channel setting. Source groups share timestamps and hourly rotation. Keep
-  low encoder effort and retain existing source encoders across microphone
-  switches. Pad newly appearing channels from the current segment's start;
-  retain disappearing channels as silence until rotation. Timestamp filenames
-  use nine fractional-second digits followed by the source suffix.
-- Configuration uses go-toml and `[input]`/`[output]`. Default microphone preference
-  is `*`; unlisted inputs remain eligible. Global `!` exclusions and case-sensitive
-  `*` name patterns apply before ordering. Log input connection/disconnection.
-- Capture gaps and process downtime remain possible. Do not claim gapless capture
-  or crash durability from a successful build or a finalized sample alone.
-- Background service startup is at GUI login after reboot, as approved by the
-  user. Keep native supervision and distinguish a loaded job from working audio.
-- Service status must show the invoked CLI version and the version reported by
-  the live service process. Never infer the running version from the binary on
-  disk; report an unloaded service as not running and missing identity as unavailable.
-- Service status also shows the recording directory, configuration path and
-  current source files. Prefer live process values; label saved service paths when live
-  values are unavailable. Never infer an active service file from another recorder.
-
-## Verification and boundaries
-
-- Runtime behavior changes require corresponding test-file changes and at least
-  90% coverage of changed runtime code; `scripts/` is excluded. Use red/green
-  tests, temporarily disable the change to demonstrate failure, then restore it.
-  Test behavior rather than constant/configuration mirrors.
-- Keep hardware capture opt-in. Never install/start a persistent service as part
-  of a build or test. External processing runs only when `output.on_close_command`
-  is configured; tests use local commands without uploads or API credentials.
-  Calendar integration remains future work.
-- Native service tests use unique transient launchd jobs and retained `.tmp`
-  plists, without audio capture or installation in `~/Library/LaunchAgents`.
-  Never use the production service label in lifecycle tests.
-- Ask first before adding any external dependency. Approved CI dependencies are
-  checkout v7, setup-go v7, cache v6, upload-artifact v7, download-artifact v8,
-  and just 1.58.0. No extra runtime dependencies are authorized by release
-  work.
-- Never publish releases, tags, packages or deployments without explicit user
-  authorization. Authorization applies only to the requested release.
-- Do not edit, stage, reset or commit another agent's changes. Pause and inspect
-  concurrent staging/index locks; halt and report unowned staged files stalled
-  over 60 seconds. Do not fix unrelated failures or change scope without consent.
-- Keep AGENTS.md focused on standing instructions. Do not record one-off tasks,
-  release authorizations, progress or history. Ask before resolving conflicts
-  between standing instructions.
-- Report observed bugs, contract gaps or unverified limitations under
-  `# DUE DILIGENCE`. Honor the user's stop-and-report directive for forbidden
-  solution instructions.
-
-See [contributor instructions](docs/internal/contributing.md) for native capture
-design and opt-in live verification.
+- Any code change affecting runtime results requires meaningful behavioral tests and at least 90% line and function coverage across each affected first-party package's non-test source, including unexecuted files; `scripts/` is excluded. `just coverage` and the internal package's coverage recipe enforce both thresholds. Do not waive existing gates. Keep disposable red/green evidence in `.tmp` and retained reports in ignored `.state`.
+- Before running a check, compare its source, test, fixture, configuration, toolchain and embedded-document inputs with the changed files. Skip unchanged-input checks and report why; run checks whose inputs changed or are uncertain. Never bypass hooks, CI or required gates.
+- Use controlled audio and local process/socket fixtures by default. Live microphone capture and changes to the user's login service require explicit authorization.
+- Never publish releases, tags, packages or production deployments without explicit user authorization.
+- Persist standing rules in place; keep progress, test outcomes and handoffs outside this file.

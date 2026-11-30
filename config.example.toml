@@ -92,7 +92,7 @@ bitrate = 32000
 # Codec reference: https://www.rfc-editor.org/rfc/rfc6716.html#section-2.1.5
 complexity = 2
 
-# output.sync_interval: string specifying a positive Go duration.
+# output.sync_interval: string specifying a positive duration.
 # Default: "5s". Examples: "500ms", "5s", "1m", "1m30s".
 # Units: ns, us (or µs), ms, s, m, h. Fractional values such as "1.5s" work.
 # Zero, negative values, bare numbers, and a 'd' day unit are invalid.
