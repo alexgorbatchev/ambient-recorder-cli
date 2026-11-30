@@ -1,11 +1,11 @@
 use super::Agent;
-use crate::{Error, Result, service_info};
+use crate::{Context, Error, Result, service_info};
 use std::{
     fs::{self, OpenOptions},
+    io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
 };
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn path_value(path: &Path) -> Result<plist::Value> {
@@ -20,23 +20,50 @@ pub(super) fn create_directory(path: &Path) -> Result<()> {
         .create(path)?;
     Ok(())
 }
-pub(super) fn create(path: &Path, value: &plist::Value) -> Result<()> {
+/// Encode with ordered keys and a final newline, matching the native writer.
+pub fn encode(value: &plist::Value) -> Result<Vec<u8>> {
+    let mut value = value.clone();
+    sort(&mut value);
+    let mut data = Vec::new();
+    value.to_writer_xml(&mut data)?;
+    if data.last() != Some(&b'\n') {
+        data.push(b'\n');
+    }
+    Ok(data)
+}
+fn sort(value: &mut plist::Value) {
+    match value {
+        plist::Value::Dictionary(fields) => {
+            fields.sort_keys();
+            fields.values_mut().for_each(sort);
+        }
+        plist::Value::Array(values) => values.iter_mut().for_each(sort),
+        _ => {}
+    }
+}
+pub(super) fn create(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    let write = (|| {
-        value.to_writer_xml(&mut file)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write {
+        .open(path)
+        .with_context(|| {
+            if path.exists() {
+                "service already installed; use service restart, or service uninstall before reinstalling".into()
+            } else {
+                "create service file".into()
+            }
+        })?;
+    if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);
-        return match fs::remove_file(path) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(Error::Multiple(vec![error, cleanup.into()])),
-        };
+        let mut errors = vec![Error::Context {
+            context: "write service file".into(),
+            source: Box::new(error.into()),
+        }];
+        if let Err(cleanup) = fs::remove_file(path) {
+            errors.push(cleanup.into());
+        }
+        return crate::join(errors);
     }
     Ok(())
 }
@@ -49,12 +76,19 @@ impl Agent {
             if !self.installed()? {
                 return Err(Error::Invalid("service is not installed".into()));
             }
-            let mut file = tokio::fs::File::open(&self.plist).await?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).await?;
-            Ok(plist::Value::from_reader(std::io::Cursor::new(bytes))?)
+            let bytes = tokio::fs::read(&self.plist)
+                .await
+                .context("read service configuration")?;
+            plist::Value::from_reader(std::io::Cursor::new(bytes))
+                .context("decode service configuration")
         };
-        tokio::select! {biased;_=token.cancelled()=>Err(Error::Cancelled),result=tokio::time::timeout(std::time::Duration::from_secs(1),read)=>result.map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut,"read service configuration timed out"))?}
+        tokio::select! {biased;
+            _=token.cancelled()=>Err(Error::Cancelled),
+            result=tokio::time::timeout(std::time::Duration::from_secs(1),read)=>result
+                .map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut,"timed out"))
+                .context("read service configuration")
+                .flatten(),
+        }
     }
     pub async fn refresh(&self, token: &CancellationToken) -> Result<bool> {
         let mut value = self.read_configuration(token).await?;
@@ -83,15 +117,21 @@ impl Agent {
         changed |= env.get(service_info::ENVIRONMENT) != Some(&socket);
         env.insert(service_info::ENVIRONMENT.into(), socket);
         if changed {
+            let data = encode(&value)?;
             let mut temporary = tempfile::Builder::new()
                 .prefix(".ambient-recorder-")
                 .suffix(".plist")
                 .tempfile_in(self.plist.parent().expect("absolute service file parent"))?;
-            value.to_writer_xml(temporary.as_file_mut())?;
-            temporary.as_file().sync_all()?;
-            temporary
-                .persist(&self.plist)
-                .map_err(|e| Error::Io(e.error))?;
+            let file = temporary.as_file_mut();
+            file.write_all(&data)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| {
+                    temporary
+                        .persist(&self.plist)
+                        .map(drop)
+                        .map_err(|error| error.error)
+                })
+                .context("update installed service")?;
         }
         Ok(changed)
     }

@@ -7,7 +7,7 @@ use std::{path::PathBuf, time::Duration};
 #[test]
 fn overlays_are_strict_but_validated_after_explicit_flags() {
     let root = tempfile::tempdir().unwrap();
-    let paths = Paths::new(root.path().to_path_buf(), None, None).unwrap();
+    let paths = Paths::new(root.path().to_path_buf(), None, None);
     let file = root.path().join("settings.toml");
     std::fs::write(
         &file,
@@ -23,7 +23,7 @@ fn overlays_are_strict_but_validated_after_explicit_flags() {
     });
     assert_eq!(cfg.validate().unwrap(), Duration::from_secs(5));
     assert_eq!(cfg.output.complexity, 8);
-    assert_eq!(cfg.output.dir, paths.output());
+    assert_eq!(cfg.output.dir, paths.output().unwrap());
     for invalid in [
         "unknown=1",
         "[output]\nunknown=1",
@@ -37,12 +37,24 @@ fn overlays_are_strict_but_validated_after_explicit_flags() {
     assert!(Settings::load(&paths, Some(&file)).is_err());
     assert_eq!(Settings::load(&paths, None).unwrap().1, None);
     let created = Settings::create(&paths, None).unwrap();
-    assert_eq!(created, paths.config());
+    assert_eq!(created, paths.config().unwrap());
     assert!(Settings::create(&paths, None).is_err());
     assert!(Settings::load(&paths, None).unwrap().0.validate().is_ok());
-    assert!(Paths::new(PathBuf::new(), None, None).is_err());
-    assert!(Paths::new(root.path().into(), Some("relative".into()), None).is_err());
-    assert!(Paths::new(root.path().into(), None, Some("relative".into())).is_err());
+    assert!(
+        Paths::new(PathBuf::new(), None, None)
+            .config()
+            .unwrap_err()
+            .to_string()
+            .contains("$HOME is not defined")
+    );
+    // An unusable base affects only the paths beneath it.
+    let paths = Paths::new(root.path().into(), None, Some("relative".into()));
+    assert!(paths.config().is_ok());
+    assert_eq!(
+        paths.output().unwrap_err().to_string(),
+        "XDG_DATA_HOME must be an absolute path: \"relative\""
+    );
+    assert!(Settings::load(&paths, None).is_err());
 }
 
 #[test]
@@ -109,15 +121,22 @@ async fn environment_paths_follow_process_settings() {
         let root = PathBuf::from(std::env::var_os("AMBIENT_PATH_ROOT").unwrap());
         let result = Paths::from_environment();
         match case.as_str() {
-            "missing" => assert!(result.unwrap_err().to_string().contains("HOME is required")),
+            "missing" => assert!(
+                result
+                    .config()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("$HOME is not defined")
+            ),
             "relative" => assert!(
                 result
+                    .config()
                     .unwrap_err()
                     .to_string()
                     .contains("XDG_CONFIG_HOME must be an absolute path")
             ),
             "defaults" | "empty" | "explicit" => {
-                let paths = result.unwrap();
+                let paths = result;
                 let (config, output) = if case == "explicit" {
                     (
                         root.join("config/ambient-recorder/config.toml"),
@@ -129,8 +148,8 @@ async fn environment_paths_follow_process_settings() {
                         root.join("home/.local/share/ambient-recorder"),
                     )
                 };
-                assert_eq!(paths.config(), config);
-                assert_eq!(paths.output(), output);
+                assert_eq!(paths.config().unwrap(), config);
+                assert_eq!(paths.output().unwrap(), output);
                 assert_eq!(paths.resolve_config(None).unwrap(), config);
                 assert_eq!(
                     paths
@@ -208,4 +227,116 @@ async fn environment_paths_follow_process_settings() {
         );
         assert_eq!(std::fs::read_to_string(root.join("checked")).unwrap(), case);
     }
+}
+
+#[test]
+fn finalized_file_command_is_optional_and_validated() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(root.path().into(), None, None);
+    let file = root.path().join("settings.toml");
+    let load = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        Settings::load(&paths, Some(&file)).unwrap().0
+    };
+    let settings = load("output.on_close_command = [\"notify\", \"{file}\", \"a b\"]");
+    assert_eq!(
+        settings.output.on_close_command,
+        ["notify", "{file}", "a b"]
+    );
+    settings.validate().unwrap();
+    assert!(load("output.on_close_command = []").validate().is_ok());
+    for (text, message) in [
+        ("output.on_close_command = [' ']", "nonempty executable"),
+        (
+            "output.on_close_command = [\"a\", \"b\\u0000\"]",
+            "NUL bytes",
+        ),
+    ] {
+        let error = load(text).validate().unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
+fn setting_names_match_in_any_letter_case_with_exact_spelling_first() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(root.path().into(), None, None);
+    let file = root.path().join("settings.toml");
+    std::fs::write(
+        &file,
+        "[OUTPUT]\nDir = '/audio'\nBitrate = 1\nbitrate = 64000\n[Input]\nMicrophones = ['USB']\n",
+    )
+    .unwrap();
+    let settings = Settings::load(&paths, Some(&file)).unwrap().0;
+    assert_eq!(settings.output.dir, PathBuf::from("/audio"));
+    assert_eq!(settings.output.bitrate, 64000);
+    assert_eq!(settings.input.microphones, ["USB"]);
+    std::fs::write(&file, "[output]\nbitrate = 99999999999\n").unwrap();
+    let settings = Settings::load(&paths, Some(&file)).unwrap().0;
+    assert!(
+        settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("6000..128000")
+    );
+}
+
+#[test]
+fn created_configuration_lists_every_setting_and_reloads_to_the_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    for (index, (data, quoted)) in [
+        ("/data", "'/data/ambient-recorder'"),
+        ("/it's", "\"/it's/ambient-recorder\""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let paths = Paths::new(root.path().into(), None, Some(data.into()));
+        let path = root.path().join(format!("new{index}.toml"));
+        Settings::create(&paths, Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "[input]\nmicrophones = ['*']\n\n[output]\non_close_command = []\ndir = {quoted}\nbitrate = 32000\ncomplexity = 2\nsync_interval = '5s'\n"
+            )
+        );
+        assert_eq!(
+            Settings::load(&paths, Some(&path)).unwrap().0,
+            Settings::defaults(&paths).unwrap()
+        );
+    }
+}
+
+#[test]
+fn configuration_example_states_the_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(root.path().into(), None, None);
+    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../config.example.toml")
+        .canonicalize()
+        .unwrap();
+    let (settings, _) = Settings::load(&paths, Some(&example)).unwrap();
+    assert_eq!(settings, Settings::defaults(&paths).unwrap());
+}
+
+#[test]
+fn absolute_paths_have_one_spelling() {
+    use ambient_recorder::config::absolute;
+    let here = std::env::current_dir().unwrap();
+    for (path, expected) in [
+        ("/a/b/", PathBuf::from("/a/b")),
+        ("/a/./b/../c", "/a/c".into()),
+        ("/../a", "/a".into()),
+        ("/", "/".into()),
+        ("x/../y", here.join("y")),
+        (".", here.clone()),
+    ] {
+        assert_eq!(
+            absolute(path).unwrap().as_os_str(),
+            expected.as_os_str(),
+            "{path}"
+        );
+    }
+    assert!(absolute("").is_err());
 }

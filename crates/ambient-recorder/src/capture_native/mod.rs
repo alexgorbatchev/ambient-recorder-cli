@@ -73,9 +73,9 @@ unsafe extern "C-unwind" fn audio(
     let mixer = unsafe { &mut *callback.mixer.get() };
     let list = input.as_ptr();
     let count = unsafe { (*list).mNumberBuffers as usize };
-    if count == 0 || count > MAX_STREAMS {
+    if count > MAX_STREAMS {
         mixer.mark_changed();
-    } else {
+    } else if count > 0 {
         let native = unsafe {
             std::slice::from_raw_parts(ptr::addr_of!((*list).mBuffers).cast::<AudioBuffer>(), count)
         };
@@ -88,8 +88,10 @@ unsafe extern "C-unwind" fn audio(
         for (buffer, value) in buffers.iter_mut().zip(native) {
             let channels = value.mNumberChannels as usize;
             let bytes = value.mDataByteSize as usize;
-            if channels == 0
-                || !bytes.is_multiple_of(channels.saturating_mul(4))
+            if channels == 0 {
+                continue;
+            }
+            if !bytes.is_multiple_of(channels.saturating_mul(4))
                 || bytes / channels / 4 > MAX_FRAMES
                 || (!value.mData.is_null() && !value.mData.cast::<f32>().is_aligned())
             {
@@ -149,15 +151,15 @@ fn authorize() -> Result<()> {
             match rx.recv_timeout(Duration::from_secs(60)) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(Error::Invalid(
-                    "microphone permission denied; allow access in Privacy & Security".into(),
+                    "microphone permission denied or restricted; enable microphone access in System Settings > Privacy & Security".into(),
                 )),
-                Err(error) => Err(Error::Invalid(format!(
-                    "waiting for microphone permission: {error}"
-                ))),
+                Err(_) => Err(Error::Invalid(
+                    "microphone permission request is pending".into(),
+                )),
             }
         }
         _ => Err(Error::Invalid(
-            "microphone permission denied or restricted; allow access in Privacy & Security".into(),
+            "microphone permission denied or restricted; enable microphone access in System Settings > Privacy & Security".into(),
         )),
     }
 }
@@ -203,6 +205,7 @@ struct Capture {
     callback: Option<Box<Callback>>,
     reader: Option<Reader>,
     rate: f64,
+    channels: usize,
     clock: Clock,
     calibrated: Instant,
     closed: bool,
@@ -224,6 +227,7 @@ impl Capture {
             callback: None,
             reader: None,
             rate: 0.,
+            channels: 0,
             clock: Clock::new(host, wall, 1.),
             calibrated: Instant::now(),
             closed: false,
@@ -300,9 +304,15 @@ impl Capture {
             kAudioTapPropertyFormat,
             kAudioObjectPropertyScopeGlobal,
         )?;
-        let channels =
-            properties::input_channels(self.microphone.id)? + tap_format.mChannelsPerFrame as usize;
+        let microphones = properties::input_channels(self.microphone.id)?;
+        if microphones == 0 || tap_format.mChannelsPerFrame != 1 {
+            return Err(Error::Invalid(
+                "capture requires microphone channels and a mono playback tap".into(),
+            ));
+        }
+        let channels = microphones + 1;
         let streams = properties::configure(self.aggregate, channels, self.rate)?;
+        self.channels = channels;
         let (mixer, reader) = queue(channels);
         let health = mixer.health.clone();
         self.callback = Some(Box::new(Callback {
@@ -311,11 +321,6 @@ impl Capture {
             busy: AtomicBool::new(false),
         }));
         self.reader = Some(reader);
-        self.watch(
-            self.aggregate,
-            kAudioDevicePropertyNominalSampleRate,
-            kAudioObjectPropertyScopeGlobal,
-        )?;
         for stream in streams {
             self.watch(
                 stream,
@@ -385,6 +390,9 @@ impl Session for Capture {
     fn sample_rate(&self) -> f64 {
         self.rate
     }
+    fn channels(&self) -> usize {
+        self.channels
+    }
     fn microphone(&self) -> &Device {
         &self.microphone
     }
@@ -392,9 +400,9 @@ impl Session for Capture {
         self.aggregate
     }
     fn read(&mut self, pcm: &mut [f32]) -> Result<Option<Acquired>> {
-        if self.closed || pcm.len() < MAX_FRAMES {
+        if self.closed || pcm.len() < MAX_FRAMES * self.channels {
             return Err(Error::Invalid(
-                "capture is closed or read buffer is smaller than 8192 frames".into(),
+                "capture is closed or PCM buffer is too small".into(),
             ));
         }
         let Some(chunk) = self.reader.as_mut().unwrap().read(pcm)? else {
@@ -461,17 +469,19 @@ impl Session for Capture {
         if let Some(callback) = self.callback.as_deref() {
             let data = (callback as *const Callback).cast_mut();
             for (object, mut addr) in self.watches.drain(..) {
-                if let Err(error) = status(
-                    unsafe {
-                        AudioObjectRemovePropertyListener(
-                            object,
-                            NonNull::from(&mut addr),
-                            Some(property_changed),
-                            data.cast(),
-                        )
-                    },
-                    "remove property listener",
-                ) {
+                let code = unsafe {
+                    AudioObjectRemovePropertyListener(
+                        object,
+                        NonNull::from(&mut addr),
+                        Some(property_changed),
+                        data.cast(),
+                    )
+                };
+                // Device or stream removal also removes its listeners; nothing is
+                // left to deregister once the watched object no longer exists.
+                if code != kAudioHardwareBadObjectError
+                    && let Err(error) = status(code, "remove property listener")
+                {
                     errors.push(error.to_string());
                 }
             }

@@ -1,11 +1,13 @@
+mod commands;
 mod runtime;
-mod sink;
 mod source;
+mod tracks;
 mod watchdog;
 use crate::{Error, Result};
+pub use commands::{Commands, Completed};
 pub use runtime::{RunConfig, Timing, run};
-pub use sink::{Event, Sink};
 pub use source::Source;
+pub use tracks::{Event, Tracks};
 pub use watchdog::Watchdog;
 
 /// Divide before multiplying so recordings spanning months cannot overflow a

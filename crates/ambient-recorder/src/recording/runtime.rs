@@ -1,9 +1,10 @@
-use super::{Event, Sink, Source, Watchdog};
+use super::{Commands, Event, Source, Tracks, Watchdog};
 use crate::{
     Error, Result,
     audio::EncoderConfig,
     capture::{Backend, MAX_FRAMES, Monitor, Session},
     config::Settings,
+    display,
     journal::{Journal, Level, Record},
     microphone::{Device, Preferences},
     storage::Store,
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::Write,
-    path::Path,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -46,7 +47,7 @@ impl Default for Timing {
         }
     }
 }
-type CurrentHandler = Box<dyn FnMut(Option<&Path>)>;
+type CurrentHandler = Box<dyn FnMut(&[PathBuf])>;
 type MicrophoneHandler = Box<dyn FnMut(&str)>;
 pub struct RunConfig {
     pub settings: Settings,
@@ -72,15 +73,21 @@ fn fatal(error: &Error) -> bool {
     match error {
         Error::Cleanup(_) | Error::UnsupportedPlatform => true,
         Error::Multiple(errors) => errors.iter().any(fatal),
+        Error::Context { source, .. } => fatal(source),
         _ => false,
     }
 }
-fn finish(errors: Vec<Error>) -> Result<()> {
-    if errors.is_empty() {
-        Ok(())
+/// Whole numbers have no fractional part in diagnostics.
+fn number(value: f64) -> Value {
+    if value.fract() == 0. && value.abs() < i64::MAX as f64 {
+        json!(value as i64)
     } else {
-        Err(Error::Multiple(errors))
+        json!(value)
     }
+}
+
+fn local(at: chrono::DateTime<chrono::Utc>) -> String {
+    display::timestamp(&at.with_timezone(&chrono::Local))
 }
 
 /// Run the native owner loop, or provide a controlled Backend for offline audio
@@ -116,27 +123,29 @@ pub fn run(
     if token.is_cancelled() {
         return Ok(());
     }
-    config.settings.output.dir = std::path::absolute(&config.settings.output.dir)?;
+    config.settings.output.dir = crate::config::absolute(&config.settings.output.dir)?;
     let watchdog = Watchdog::native(config.timing.watchdog);
     let store = Arc::new(Store::open(&config.settings.output.dir)?);
     let _lock = store.lock()?;
     let journal = Journal::new(store.clone(), console, config.agent, config.color);
-    let mut sink = Sink::new(
+    let mut tracks = Tracks::new(
         store,
         EncoderConfig {
             sample_rate: 48_000,
-            bitrate: config.settings.output.bitrate,
-            complexity: config.settings.output.complexity,
+            bitrate: config.settings.output.bitrate as i32,
+            complexity: config.settings.output.complexity as i32,
         },
     )?;
     if let Some(handler) = config.on_current.take() {
-        sink.on_current(handler);
+        tracks.on_current(handler);
     }
+    let commands = Commands::new(config.settings.output.on_close_command.clone());
     let mut runner = Runner {
         backend,
         config,
         preferences,
-        sink,
+        tracks,
+        commands,
         journal,
         watchdog: &watchdog,
         monitor: None,
@@ -150,7 +159,7 @@ pub fn run(
     let result = runner.execute(token);
     watchdog.pulse();
     let mut errors: Vec<_> = result.err().into_iter().collect();
-    if let Err(error) = runner.sink.close() {
+    if let Err(error) = runner.tracks.close() {
         errors.push(error);
     }
     runner.segment_events();
@@ -159,16 +168,18 @@ pub fn run(
     {
         errors.push(error);
     }
+    runner.close_commands();
     if let Err(error) = runner.journal.close() {
         errors.push(error);
     }
-    finish(errors)
+    crate::join(errors)
 }
 struct Runner<'a> {
     backend: &'a mut dyn Backend,
     config: RunConfig,
     preferences: Preferences,
-    sink: Sink,
+    tracks: Tracks,
+    commands: Option<Commands>,
     journal: Journal,
     watchdog: &'a Watchdog,
     monitor: Option<Box<dyn Monitor>>,
@@ -201,10 +212,10 @@ impl Runner<'_> {
             ),
         }
         self.log(Level::Info, "Recorder started", json!({"pid":std::process::id(),"bitrate":self.config.settings.output.bitrate,
-            "complexity":self.config.settings.output.complexity,"sync_interval":self.config.settings.output.sync_interval,"microphone_preferences":self.config.settings.input.microphones}));
+            "complexity":self.config.settings.output.complexity,"sync_interval":display::duration(self.sync_interval),"microphone_preferences":self.config.settings.input.microphones}));
         let mut retry = self.config.timing.retry_initial;
         while !token.is_cancelled() {
-            self.watchdog.pulse();
+            self.pulse();
             match self.session(token) {
                 Ok(End::Switch | End::Stalled) => {
                     retry = self.config.timing.retry_initial;
@@ -222,7 +233,7 @@ impl Runner<'_> {
                 Err(error) => self.log(
                     Level::Warn,
                     "Audio capture unavailable; retrying",
-                    json!({"error":error.to_string(),"retry_in":format!("{retry:?}")}),
+                    json!({"error":error.to_string(),"retry_in":display::duration(retry)}),
                 ),
             }
             if !self.wait(token, retry) {
@@ -254,7 +265,7 @@ impl Runner<'_> {
             failures.push(Error::Invalid(
                 "no microphone currently available for capture".into(),
             ));
-            return Err(Error::Multiple(failures));
+            return Err(crate::join(failures).expect_err("at least one failure"));
         };
         self.aggregate = capture.aggregate_id();
         let device = capture.microphone().clone();
@@ -266,14 +277,15 @@ impl Runner<'_> {
             });
         }
         let mut fields = device_fields(&device);
-        fields["sample_rate"] = json!(capture.sample_rate());
+        fields["sample_rate"] = number(capture.sample_rate());
         fields["playback"] = json!("system");
-        fields["output_directory"] = json!(self.config.settings.output.dir);
+        fields["output_directory"] = json!(self.config.settings.output.dir.display().to_string());
         self.log(Level::Info, "Capture device opened", fields);
-        let mut pcm = vec![0.; MAX_FRAMES];
+        let channels = capture.channels();
+        let mut pcm = vec![0.; MAX_FRAMES * channels];
         let mut errors = Vec::new();
         let mut outcome = End::Cancelled;
-        match Source::new(capture.sample_rate()) {
+        match Source::new(capture.sample_rate(), channels.saturating_sub(1)) {
             Err(error) => {
                 errors.push(error);
                 if let Err(error) = capture.stop() {
@@ -285,17 +297,17 @@ impl Runner<'_> {
                     Ok(end) => outcome = end,
                     Err(error) => errors.push(error),
                 }
-                self.watchdog.pulse();
+                self.pulse();
                 match capture.stop() {
                     Err(error) => errors.push(error),
                     Ok(()) => loop {
                         match capture.read(&mut pcm) {
-                            Ok(Some(chunk)) if chunk.frames > 0 && chunk.frames <= pcm.len() => {
-                                if let Err(error) =
-                                    source.write(chunk.time, &pcm[..chunk.frames], |at, pcm| {
-                                        self.persist(token, at, pcm)
-                                    })
-                                {
+                            Ok(Some(chunk)) if chunk.frames > 0 && chunk.frames <= MAX_FRAMES => {
+                                if let Err(error) = source.write(
+                                    chunk.time,
+                                    &pcm[..chunk.frames * channels],
+                                    |at, pcm| self.persist(token, at, pcm),
+                                ) {
                                     errors.push(error);
                                     break;
                                 }
@@ -324,7 +336,7 @@ impl Runner<'_> {
         if let Some(handler) = self.config.on_microphone.as_mut() {
             handler("");
         }
-        finish(errors)?;
+        crate::join(errors)?;
         Ok(outcome)
     }
     fn consume(
@@ -334,6 +346,7 @@ impl Runner<'_> {
         source: &mut Source,
         pcm: &mut [f32],
     ) -> Result<End> {
+        let channels = capture.channels();
         let mut last_frame = Instant::now();
         let mut last_sync = last_frame;
         let mut last_status = last_frame;
@@ -342,14 +355,14 @@ impl Runner<'_> {
         let mut frames = 0u64;
         let mut dropped = 0;
         while !token.is_cancelled() {
-            self.watchdog.pulse();
+            self.pulse();
             if last_clock.elapsed() >= self.config.timing.clock {
                 let shift = capture.recalibrate()?;
                 if !shift.is_zero() {
                     self.log(
                         Level::Warn,
                         "Capture wall clock recalibrated",
-                        json!({"clock_shift":format!("{shift}")}),
+                        json!({"clock_shift":display::nanoseconds(i128::from(shift.num_seconds()) * 1_000_000_000 + i128::from(shift.subsec_nanos()))}),
                     );
                 }
                 last_clock = Instant::now();
@@ -365,10 +378,18 @@ impl Runner<'_> {
                             .first()
                             .is_none_or(|d| d.id != capture.microphone().id) =>
                     {
+                        let previous = capture.microphone();
+                        let mut fields = json!({"previous_microphone_id":previous.id,"previous_microphone_uid":previous.uid,"previous_microphone_name":previous.name});
+                        if let Some(next) = self.preferred().first()
+                            && let (Value::Object(fields), Value::Object(next)) =
+                                (&mut fields, device_fields(next))
+                        {
+                            fields.extend(next);
+                        }
                         self.log(
                             Level::Info,
                             "Microphone preference switch requested",
-                            json!({"previous_microphone_name":capture.microphone().name}),
+                            fields,
                         );
                         return Ok(End::Switch);
                     }
@@ -377,7 +398,7 @@ impl Runner<'_> {
             }
             let chunk = capture.read(pcm)?;
             if let Some(chunk) = chunk {
-                if chunk.frames == 0 || chunk.frames > pcm.len() {
+                if chunk.frames == 0 || chunk.frames > MAX_FRAMES {
                     return Err(Error::Invalid("invalid capture frame count".into()));
                 }
                 last_frame = Instant::now();
@@ -387,11 +408,11 @@ impl Runner<'_> {
                 ) {
                     let gap = current - sample - count as f64;
                     if gap.abs() > 0.5 {
-                        self.log(Level::Warn, "Capture timeline discontinuity", json!({"sample_gap":gap,"host_time":chunk.timestamp.host_time,"acquired_at":chunk.time}));
+                        self.log(Level::Warn, "Capture timeline discontinuity", json!({"sample_gap":number(gap),"host_time":chunk.timestamp.host_time,"acquired_at":local(chunk.time)}));
                     }
                 }
                 previous = Some(chunk);
-                source.write(chunk.time, &pcm[..chunk.frames], |at, pcm| {
+                source.write(chunk.time, &pcm[..chunk.frames * channels], |at, pcm| {
                     self.persist(token, at, pcm)
                 })?;
                 frames += chunk.frames as u64;
@@ -409,12 +430,12 @@ impl Runner<'_> {
             if chunk.is_none() && last_frame.elapsed() > self.config.timing.stalled {
                 self.failed(
                     capture.microphone(),
-                    &Error::Invalid("no capture frames received before timeout".into()),
+                    &Error::Invalid("no capture frames received for five seconds".into()),
                 );
                 return Ok(End::Stalled);
             }
             if last_sync.elapsed() >= self.sync_interval {
-                let audio = self.sink.sync();
+                let audio = self.tracks.sync();
                 let logs = self.journal.sync();
                 let errors: Vec<_> = audio.err().into_iter().chain(logs.err()).collect();
                 if !errors.is_empty() {
@@ -427,7 +448,7 @@ impl Runner<'_> {
                 last_sync = Instant::now();
             }
             if last_status.elapsed() >= self.config.timing.status {
-                self.log(Level::Debug, "Capture progress", json!({"input_frames":frames,"dropped_frames":dropped,"acquired_at":previous.map(|p|p.time)}));
+                self.log(Level::Debug, "Capture progress", json!({"input_frames":frames,"dropped_frames":dropped,"acquired_at":previous.map_or_else(||"0001-01-01T00:00:00Z".into(),|p|local(p.time))}));
                 last_status = Instant::now();
             }
             if chunk.is_none() {
@@ -440,20 +461,23 @@ impl Runner<'_> {
         &mut self,
         token: &CancellationToken,
         at: chrono::DateTime<chrono::Utc>,
-        pcm: &[f32],
+        pcm: &[Vec<f32>],
     ) -> Result<()> {
         let mut retry = self.config.timing.retry_initial;
         loop {
-            self.watchdog.pulse();
-            match self.sink.write(at.with_timezone(&chrono::Local), pcm) {
+            self.pulse();
+            match self.tracks.write(at.with_timezone(&chrono::Local), pcm) {
                 Ok(()) => {
                     self.segment_events();
                     return Ok(());
                 }
                 Err(error) => {
-                    let closed = self.sink.close();
+                    let mut failure = error.to_string();
+                    if let Err(error) = self.tracks.close() {
+                        failure = format!("{failure}; {error}");
+                    }
                     self.segment_events();
-                    self.log(Level::Warn, "Audio storage unavailable; replaying pending block into a new segment", json!({"error":error.to_string(),"close_error":closed.err().map(|e|e.to_string()),"acquired_at":at,"replayed_frames":pcm.len(),"retry_in":format!("{retry:?}")}));
+                    self.log(Level::Warn, "Audio storage unavailable; replaying pending source block into a new segment group", json!({"error":failure,"acquired_at":local(at),"replayed_frames":pcm[0].len(),"retry_in":display::duration(retry)}));
                     if !self.wait(token, retry) {
                         return Err(error);
                     }
@@ -463,30 +487,76 @@ impl Runner<'_> {
         }
     }
     fn segment_events(&mut self) {
-        for event in self.sink.events() {
+        for event in self.tracks.events() {
             match event {
-                Event::Opened { path, acquired_at } => self.log(
+                Event::Opened {
+                    path,
+                    source,
+                    acquired_at,
+                } => self.log(
                     Level::Info,
                     "Recording segment opened",
-                    json!({"path":path,"acquired_at":acquired_at,"sample_rate":48000,"channels":1}),
+                    json!({"path":path.display().to_string(),"source":source,"acquired_at":display::timestamp(&acquired_at),"sample_rate":48000,"channels":1}),
                 ),
                 Event::Closed {
                     path,
+                    source,
                     frames,
                     error,
-                } => self.log(
-                    Level::Info,
-                    "Recording segment closed",
-                    json!({"path":path,"input_frames":frames,"error":error}),
-                ),
+                } => {
+                    self.log(
+                        Level::Info,
+                        "Recording segment closed",
+                        json!({"path":path.display().to_string(),"source":source,"input_frames":frames,"error":error}),
+                    );
+                    if let Some(commands) = &self.commands
+                        && frames > 0
+                        && error.is_none()
+                    {
+                        commands.enqueue(path);
+                    }
+                }
             }
         }
     }
-    fn wait(&self, token: &CancellationToken, duration: Duration) -> bool {
+    fn pulse(&mut self) {
+        self.watchdog.pulse();
+        let completed = self
+            .commands
+            .as_ref()
+            .map(Commands::completed)
+            .unwrap_or_default();
+        for command in completed {
+            let error = command.error.map(|error| error.to_string());
+            let (level, message) = if error.is_some() {
+                (Level::Warn, "Recording command failed")
+            } else {
+                (Level::Info, "Recording command completed")
+            };
+            self.log(
+                level,
+                message,
+                json!({"path":command.path.display().to_string(),"error":error}),
+            );
+        }
+    }
+    /// Wait for queued commands; each is bounded, so waiting counts as progress.
+    fn close_commands(&mut self) {
+        while self
+            .commands
+            .as_mut()
+            .is_some_and(|commands| !commands.finished())
+        {
+            self.pulse();
+            std::thread::sleep(self.config.timing.poll);
+        }
+        self.pulse();
+    }
+    fn wait(&mut self, token: &CancellationToken, duration: Duration) -> bool {
         let start = Instant::now();
         while !token.is_cancelled() {
             let Some(remaining) = duration.checked_sub(start.elapsed()) else {
-                self.watchdog.pulse();
+                self.pulse();
                 return true;
             };
             std::thread::sleep(remaining.min(self.config.timing.poll));

@@ -1,8 +1,9 @@
 //! Per-user launchd supervision. Filesystem and process destinations are explicit.
 mod plist_file;
+pub use plist_file::encode;
 mod process;
 mod status;
-use crate::{Error, Result, service_info};
+use crate::{Context, Error, Result, service_info};
 pub use status::{RecordingPaths, ServiceStatus};
 use std::{
     fs,
@@ -86,7 +87,7 @@ impl Agent {
                 self.plist.display()
             ))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e).context("inspect service file"),
         }
     }
     pub async fn loaded(&self, token: &CancellationToken) -> Result<Option<Vec<u8>>> {
@@ -103,22 +104,21 @@ impl Agent {
         if token.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let value = self.configuration(settings)?;
-        plist_file::create_directory(
-            self.plist
-                .parent()
-                .ok_or_else(|| Error::Invalid("service path has no parent".into()))?,
-        )?;
-        plist_file::create_directory(&settings.output)?;
+        let value = plist_file::encode(&self.configuration(settings)?)?;
+        let directory = self
+            .plist
+            .parent()
+            .ok_or_else(|| Error::Invalid("service path has no parent".into()))?;
+        for directory in [directory, &settings.output] {
+            plist_file::create_directory(directory)
+                .with_context(|| format!("create service directory {}", directory.display()))?;
+        }
         plist_file::create(&self.plist, &value)?;
-        self.start(false, token).await.map_err(|e| {
-            Error::Multiple(vec![
-                Error::Invalid(format!(
-                    "service file saved at {}; correct the error and retry service start",
-                    self.plist.display()
-                )),
-                e,
-            ])
+        self.start(false, token).await.with_context(|| {
+            format!(
+                "service file saved at {}; correct the error and retry service start",
+                self.plist.display()
+            )
         })
     }
     pub async fn start(&self, restart: bool, token: &CancellationToken) -> Result<()> {
@@ -177,7 +177,7 @@ impl Agent {
                     match fs::remove_file(&self.plist) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(e).context("remove service file"),
                     }
                 }
                 Ok(())

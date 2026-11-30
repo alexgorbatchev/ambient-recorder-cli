@@ -1,8 +1,9 @@
-use crate::{Error, Result, cli, completion, output};
+use crate::{Error, Result, VERSION, cli, completion, output};
 use ambient_recorder::{
     capture::Backend,
     config::{Overrides, Paths, Settings},
-    launchd::{Action, Agent, AgentSettings},
+    display,
+    launchd::{self, Action, Agent, AgentSettings},
     recording::{self, RunConfig},
     service_info::{Info, Server},
     storage,
@@ -22,17 +23,6 @@ use tokio_util::sync::CancellationToken;
 pub struct Prepared {
     matches: ArgMatches,
 }
-impl Prepared {
-    pub fn uses_configuration(&self) -> bool {
-        match self.matches.subcommand() {
-            Some(("config" | "recording", _)) => true,
-            Some(("service", group)) => {
-                matches!(group.subcommand_name(), Some("print" | "install"))
-            }
-            _ => false,
-        }
-    }
-}
 pub fn prepare<I, T>(args: I, mode: Mode, out: &mut dyn Write) -> Result<Option<Prepared>>
 where
     I: IntoIterator<Item = T>,
@@ -45,22 +35,18 @@ where
             out.write_all(e.to_string().as_bytes())?;
             return Ok(None);
         }
-        Err(e) => return Err(Error::Invalid(e.to_string())),
+        Err(e) => {
+            let message = e.to_string();
+            let message = message.strip_prefix("error: ").unwrap_or(&message);
+            return Err(Error::Invalid(message.trim_end().into()));
+        }
     };
     if matches.get_flag("version") {
-        writeln!(out, "{}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(out, "{VERSION}")?;
         return Ok(None);
     }
     if matches.subcommand_name() == Some("skill") {
-        if matches
-            .subcommand_matches("skill")
-            .and_then(|skill| skill.subcommand_name())
-            == Some("install")
-        {
-            cli_command_kit::write_skill(&command, &matches, &cli::help_options(), &mut &mut *out)?;
-        } else {
-            out.write_all(cli::SKILL.as_bytes())?;
-        }
+        cli_command_kit::write_skill(&command, &matches, &cli::help_options(mode), &mut &mut *out)?;
         return Ok(None);
     }
     let mut current = &matches;
@@ -72,14 +58,6 @@ where
     if selected.has_subcommands() {
         writeln!(out, "{}", selected.clone().render_help())?;
         return Ok(None);
-    }
-    if current.try_contains_id("output").unwrap_or(false)
-        && current.value_source("output") == Some(ValueSource::CommandLine)
-        && current
-            .get_one::<PathBuf>("output")
-            .is_some_and(|p| p.as_os_str().is_empty())
-    {
-        return Err(Error::Invalid("--output must be nonempty".into()));
     }
     Ok(Some(Prepared { matches }))
 }
@@ -144,7 +122,7 @@ impl App {
         match (subject, verb) {
             ("config", "init") => {
                 let path = Settings::create(&self.paths, Some(config))?;
-                let path = cli_command_kit::fold_home(&path, &self.home);
+                let path = display::fold(&path.display().to_string(), &self.home);
                 if self.mode == Mode::Agent {
                     writeln!(out, "config={path}")?
                 } else {
@@ -153,26 +131,34 @@ impl App {
             }
             ("config", "print-file") => {
                 let path = self.paths.resolve_config(Some(config))?;
-                if !std::fs::metadata(&path)?.is_file() {
+                let shown = display::quote(&path.display().to_string());
+                let metadata = std::fs::metadata(&path).map_err(|error| {
+                    Error::Invalid(format!("inspect configuration {shown}: {error}"))
+                })?;
+                if !metadata.is_file() {
                     return Err(Error::Invalid(format!(
-                        "configuration must be a regular file: {}",
-                        path.display()
+                        "configuration {shown} is not a regular file"
                     )));
                 }
                 self.print_path(out, &path)?;
             }
-            ("microphone", "list") => {
-                output::microphones(out, &backend.microphones()?, self.mode, &self.home)?
-            }
+            ("microphone", "list") => output::microphones(out, &backend.microphones()?, self.mode)?,
             ("recording", "print-dir" | "print-file") => {
                 let (settings, _) = self.settings(config, leaf)?;
-                let directory = std::path::absolute(&settings.output.dir)?;
-                let path = if verb == "print-file" {
-                    storage::current_file(&directory)?
+                let directory = ambient_recorder::config::absolute(&settings.output.dir)?;
+                let paths = if verb == "print-file" {
+                    storage::current_files(&directory).map_err(|error| {
+                        Error::Invalid(format!(
+                            "inspect recording in {}: {error}",
+                            display::quote(&directory.display().to_string())
+                        ))
+                    })?
                 } else {
-                    directory
+                    vec![directory]
                 };
-                self.print_path(out, &path)?;
+                for path in &paths {
+                    self.print_path(out, path)?;
+                }
             }
             ("recording", "start") => {
                 let (settings, loaded) = self.settings(config, leaf)?;
@@ -188,7 +174,8 @@ impl App {
         Ok(())
     }
     fn print_path(&self, out: &mut dyn Write, path: &Path) -> Result<()> {
-        writeln!(out, "{}", cli_command_kit::fold_home(path, &self.home))?;
+        let path = path.display().to_string();
+        writeln!(out, "{}", display::fold(&path, &self.home))?;
         Ok(())
     }
     fn settings(&self, config: &Path, m: &ArgMatches) -> Result<(Settings, Option<PathBuf>)> {
@@ -196,23 +183,12 @@ impl App {
             m.try_contains_id(key).unwrap_or(false)
                 && m.value_source(key) == Some(ValueSource::CommandLine)
         };
-        // Validate explicit overrides before any configuration-file access.
-        let output = if supplied("output") {
-            let path = m.get_one::<PathBuf>("output").expect("output path").clone();
-            if path.as_os_str().is_empty() {
-                return Err(Error::Invalid("--output must be nonempty".into()));
-            }
-            Some(path)
-        } else {
-            None
-        };
+        let output = supplied("output")
+            .then(|| m.get_one::<PathBuf>("output").cloned())
+            .flatten();
         let interval = if supplied("sync-interval") {
-            Some(format!(
-                "{}ns",
-                m.get_one::<Duration>("sync-interval")
-                    .expect("parsed interval")
-                    .as_nanos()
-            ))
+            m.get_one::<Duration>("sync-interval")
+                .map(|interval| display::duration(*interval))
         } else {
             None
         };
@@ -220,12 +196,12 @@ impl App {
         settings.apply(Overrides {
             output,
             bitrate: if supplied("bitrate") {
-                m.get_one::<i32>("bitrate").copied()
+                m.get_one::<i64>("bitrate").copied()
             } else {
                 None
             },
             complexity: if supplied("complexity") {
-                m.get_one::<i32>("complexity").copied()
+                m.get_one::<i64>("complexity").copied()
             } else {
                 None
             },
@@ -242,7 +218,7 @@ impl App {
         token: &CancellationToken,
         backend: &mut dyn Backend,
     ) -> Result<()> {
-        settings.output.dir = std::path::absolute(&settings.output.dir)?;
+        settings.output.dir = ambient_recorder::config::absolute(&settings.output.dir)?;
         let mut config = RunConfig::new(settings);
         config.agent = self.mode == Mode::Agent;
         config.color = self.color;
@@ -251,10 +227,10 @@ impl App {
                 Server::listen(
                     path,
                     Info {
-                        version: env!("CARGO_PKG_VERSION").into(),
+                        version: VERSION.into(),
                         output_dir: config.settings.output.dir.display().to_string(),
                         config_path: loaded.map(|p| p.display().to_string()).unwrap_or_default(),
-                        current_file: String::new(),
+                        current_files: Some(Vec::new()),
                         microphone: Some(String::new()),
                     },
                 )
@@ -266,8 +242,8 @@ impl App {
         if let Some(server) = &server {
             let state = server.state();
             let current = state.clone();
-            config.on_current = Some(Box::new(move |path| {
-                current.set_current_file(path.map(|p| p.display().to_string()).unwrap_or_default())
+            config.on_current = Some(Box::new(move |paths| {
+                current.set_current_files(paths.iter().map(|p| p.display().to_string()).collect())
             }));
             config.on_microphone = Some(Box::new(move |name| state.set_microphone(name)));
         }
@@ -286,6 +262,11 @@ impl App {
         }
     }
     fn agent(&self, preview: bool) -> Result<Agent> {
+        if self.home.as_os_str().is_empty() {
+            return Err(Error::Invalid(
+                "resolve home directory: $HOME is not defined".into(),
+            ));
+        }
         if let Some(agent) = &self.service {
             return Ok(agent.clone());
         }
@@ -321,11 +302,11 @@ impl App {
                     loaded = Some(Settings::create(&self.paths, Some(config))?)
                 }
                 let settings = AgentSettings {
-                    output: std::path::absolute(settings.output.dir)?,
+                    output: ambient_recorder::config::absolute(settings.output.dir)?,
                     config: loaded,
                 };
                 if verb == "print" {
-                    agent.configuration(&settings)?.to_writer_xml(out)?;
+                    out.write_all(&launchd::encode(&agent.configuration(&settings)?)?)?;
                 } else {
                     agent.install(&settings, token).await?;
                     output::service_result(out, verb, &agent, self.mode, &self.home)?;

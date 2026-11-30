@@ -68,6 +68,9 @@ impl Session for Input {
     fn sample_rate(&self) -> f64 {
         48000.
     }
+    fn channels(&self) -> usize {
+        2
+    }
     fn microphone(&self) -> &Device {
         &self.device
     }
@@ -91,7 +94,7 @@ impl Session for Input {
         if self.read > 1 {
             return Ok(None);
         }
-        pcm[..4800].fill(0.125);
+        pcm[..9600].fill(0.125);
         self.read += 1;
         Ok(Some(Acquired {
             frames: 4800,
@@ -147,7 +150,7 @@ async fn controlled_recording_publishes_native_identity_and_cleans_socket_and_se
 {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let paths = Paths::new(root.into(), None, None)?;
+    let paths = Paths::new(root.into(), None, None);
     let token = CancellationToken::new();
     let socket = root.join("record.sock");
     let mut backend = fixture(&token, Some(socket.clone()));
@@ -159,9 +162,9 @@ async fn controlled_recording_publishes_native_identity_and_cleans_socket_and_se
         Mode::Agent,
     );
     app.service_socket = Some(socket.clone());
-    fs::create_dir_all(paths.config().parent().unwrap())?;
+    fs::create_dir_all(paths.config()?.parent().unwrap())?;
     fs::write(
-        paths.config(),
+        paths.config()?,
         "[output]\nbitrate=1\ncomplexity=99\nsync_interval='invalid'\n",
     )?;
     let output = root.join("controlled audio");
@@ -189,15 +192,18 @@ async fn controlled_recording_publishes_native_identity_and_cleans_socket_and_se
     .await?;
     assert!(out.is_empty());
     assert!(!socket.exists());
-    assert!(ambient_recorder::storage::current_file(&output).is_err());
+    assert!(ambient_recorder::storage::current_files(&output).is_err());
     let info = observed.lock().unwrap();
     assert_eq!(info.len(), 1);
     assert_eq!(info[0].microphone.as_deref(), Some("Fixture USB"));
     assert_eq!(info[0].output_dir, output.display().to_string());
-    assert_eq!(info[0].config_path, paths.config().display().to_string());
-    assert!(!info[0].current_file.is_empty());
-    let audio = PathBuf::from(&info[0].current_file);
-    assert!(fs::read(audio)?.starts_with(b"OggS"));
+    assert_eq!(info[0].config_path, paths.config()?.display().to_string());
+    let files = info[0].current_files.as_ref().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files[0].ends_with("-mic-1.opus") && files[1].ends_with("-playback.opus"));
+    for file in files {
+        assert!(fs::read(file)?.starts_with(b"OggS"));
+    }
     assert!(!console.lock().unwrap().is_empty());
     drop(info);
     let store = Store::open(&output)?;
@@ -208,14 +214,14 @@ async fn controlled_recording_publishes_native_identity_and_cleans_socket_and_se
 async fn capture_start_failure_and_cancelled_defaults_release_private_identity() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let paths = Paths::new(root.into(), None, None)?;
+    let paths = Paths::new(root.into(), None, None);
     let token = CancellationToken::new();
     let mut backend = fixture(&token, None);
     backend.fail = true;
     let mut app = App::new(paths, root.into(), root.join("recorder"), Mode::Human);
     let socket = root.join("startup.sock");
     app.service_socket = Some(socket.clone());
-    let store = Store::open(app.paths.output())?;
+    let store = Store::open(app.paths.output()?)?;
     let _lock = store.lock()?;
     assert!(
         app.execute(
@@ -258,7 +264,7 @@ async fn capture_start_failure_and_cancelled_defaults_release_private_identity()
 async fn microphone_views_and_current_file_queries_use_real_inventory_and_lock_ownership()
 -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let paths = Paths::new(temp.path().into(), None, None)?;
+    let paths = Paths::new(temp.path().into(), None, None);
     let token = CancellationToken::new();
     let mut backend = fixture(&token, None);
     let mut app = App::new(
@@ -289,10 +295,13 @@ async fn microphone_views_and_current_file_queries_use_real_inventory_and_lock_o
     )
     .await?;
     assert!(String::from_utf8_lossy(&out).contains("device_id=1 default=true transport=\"USB\""));
-    let store = Store::open(paths.output())?;
+    let store = Store::open(paths.output()?)?;
     let lock = store.lock()?;
-    let segment = store.create_segment(chrono::Utc::now())?;
-    store.mark_current(&segment)?;
+    let segments = store.create_segments(
+        chrono::Utc::now(),
+        &["mic-1".to_owned(), "playback".to_owned()],
+    )?;
+    store.mark_current(&segments.files.iter().collect::<Vec<_>>())?;
     out.clear();
     app.execute(
         ["ambient-recorder", "recording", "print-file"],
@@ -302,8 +311,12 @@ async fn microphone_views_and_current_file_queries_use_real_inventory_and_lock_o
         &mut backend,
     )
     .await?;
-    assert!(String::from_utf8_lossy(&out).starts_with("~/.local/share/ambient-recorder/"));
-    drop(segment);
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("~/.local/share/ambient-recorder/"));
+    assert!(lines[0].ends_with("-mic-1.opus") && lines[1].ends_with("-playback.opus"));
+    drop(segments);
     drop(lock);
     out.clear();
     assert!(
@@ -318,13 +331,14 @@ async fn microphone_views_and_current_file_queries_use_real_inventory_and_lock_o
         .is_err()
     );
     assert!(out.is_empty());
-    let missing = temp.path().join("missing.toml");
+    let config = temp.path().join("config.toml");
+    fs::write(&config, "")?;
     let err = app
         .execute(
             [
                 "ambient-recorder",
                 "--config",
-                missing.to_str().unwrap(),
+                config.to_str().unwrap(),
                 "recording",
                 "start",
                 "--output=",
@@ -336,7 +350,7 @@ async fn microphone_views_and_current_file_queries_use_real_inventory_and_lock_o
         )
         .await
         .unwrap_err();
-    assert!(matches!(err,Error::Invalid(s) if s=="--output must be nonempty"));
+    assert!(matches!(err,Error::Invalid(s) if s.starts_with("output.dir is required")));
     Ok(())
 }
 #[tokio::test]
@@ -353,7 +367,7 @@ async fn completion_outputs_native_scripts_and_propagates_closed_output() -> Res
     let temp = tempfile::tempdir()?;
     let token = CancellationToken::new();
     let mut app = App::new(
-        Paths::new(temp.path().into(), None, None)?,
+        Paths::new(temp.path().into(), None, None),
         temp.path().into(),
         temp.path().join("recorder"),
         Mode::Agent,

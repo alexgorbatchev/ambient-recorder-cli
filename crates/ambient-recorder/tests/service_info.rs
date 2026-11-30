@@ -92,11 +92,14 @@ async fn native_unix_http_identity_is_private_exclusive_and_snapshot_owned() {
     for i in 0..12 {
         server
             .state()
-            .set_current_file(format!("/absolute/audio/{i}.opus"));
+            .set_current_files(vec![format!("/absolute/audio/{i}.opus")]);
         server.state().set_microphone(format!("USB {i}"));
         let info = query(&socket, &token).await.unwrap();
         assert_eq!(info.version, "rust-0.1.0");
-        assert_eq!(info.current_file, format!("/absolute/audio/{i}.opus"));
+        assert_eq!(
+            info.current_files,
+            Some(vec![format!("/absolute/audio/{i}.opus")])
+        );
         assert_eq!(info.microphone, Some(format!("USB {i}")));
     }
     let idle = tokio::net::UnixStream::connect(&socket).await.unwrap();
@@ -131,7 +134,7 @@ async fn native_client_rejects_invalid_oversized_and_delayed_responses_and_cance
         ("200 OK", "not json".to_string()),
         (
             "200 OK",
-            format!("{{\"version\":\"{}\"}}", "x".repeat(4096)),
+            format!("{{\"version\":\"{}\"}}", "x".repeat(1 << 20)),
         ),
         (
             "503 Service Unavailable",
@@ -148,7 +151,8 @@ async fn native_client_rejects_invalid_oversized_and_delayed_responses_and_cance
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            stream.write_all(reply.as_bytes()).await.unwrap();
+            // The client may reject an oversized reply before reading all of it.
+            let _ = stream.write_all(reply.as_bytes()).await;
         });
         let result = query(&path, &CancellationToken::new()).await;
         if status.starts_with("503") {
@@ -233,4 +237,49 @@ async fn http_methods_and_shutdown_preserve_protocol_and_replacement_socket() {
         .unwrap();
     drop((connection, accepted, replacement));
     root.close().unwrap();
+}
+
+#[tokio::test]
+async fn identity_json_is_stable_and_distinguishes_unreported_from_empty_files() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let info = Info {
+        version: "1.5.1".into(),
+        output_dir: "/audio".into(),
+        config_path: String::new(),
+        current_files: Some(vec![
+            "/audio/a-mic-1.opus".into(),
+            "/audio/a-playback.opus".into(),
+        ]),
+        microphone: Some("USB".into()),
+    };
+    assert_eq!(
+        serde_json::to_string(&info).unwrap(),
+        r#"{"version":"1.5.1","output_dir":"/audio","config_path":"","current_files":["/audio/a-mic-1.opus","/audio/a-playback.opus"],"microphone":"USB"}"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("identity.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    for (body, files) in [
+        (r#"{"version":"1"}"#, None),
+        (r#"{"version":"1","current_files":null}"#, None),
+        (r#"{"version":"1","current_files":[]}"#, Some(vec![])),
+        (
+            r#"{"version":"1","current_files":["/a"],"future":true}"#,
+            Some(vec!["/a".to_owned()]),
+        ),
+    ] {
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let token = CancellationToken::new();
+        let (result, ()) = tokio::join!(query(&socket, &token), serve);
+        assert_eq!(result.unwrap().current_files, files);
+    }
 }

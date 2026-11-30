@@ -66,6 +66,9 @@ impl Session for Input {
     fn sample_rate(&self) -> f64 {
         16_000.
     }
+    fn channels(&self) -> usize {
+        3
+    }
     fn microphone(&self) -> &Device {
         &self.device
     }
@@ -79,7 +82,7 @@ impl Session for Input {
             }
             return Ok(None);
         };
-        pcm[..frames].fill(0.1);
+        pcm[..frames * 3].fill(0.1);
         Ok(Some(Acquired {
             frames,
             time: Utc::now(),
@@ -111,8 +114,8 @@ impl Session for Input {
 #[test]
 fn controlled_capture_retries_preferences_encodes_drains_and_releases_all_owned_resources() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = Paths::new(dir.path().into(), None, None).unwrap();
-    let mut settings = Settings::defaults(&paths);
+    let paths = Paths::new(dir.path().into(), None, None);
+    let mut settings = Settings::defaults(&paths).unwrap();
     settings.output.dir = dir.path().join("audio");
     let token = CancellationToken::new();
     let closed = Arc::new(Mutex::new(Vec::new()));
@@ -132,7 +135,7 @@ fn controlled_capture_retries_preferences_encodes_drains_and_releases_all_owned_
     assert_eq!(backend.opens, 2);
     assert_eq!(*names.lock().unwrap(), ["Fixture input", ""]);
     assert_eq!(*closed.lock().unwrap(), ["stop", "input", "monitor"]);
-    assert!(ambient_recorder::storage::current_file(dir.path().join("audio")).is_err());
+    assert!(ambient_recorder::storage::current_files(dir.path().join("audio")).is_err());
     let root = dir.path().join("audio");
     let mut opus = Vec::new();
     fn visit(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -146,15 +149,25 @@ fn controlled_capture_retries_preferences_encodes_drains_and_releases_all_owned_
         }
     }
     visit(&root, &mut opus);
-    assert_eq!(opus.len(), 1);
-    let decoded = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&opus[0])
-        .args(["-f", "f32le", "-"])
-        .output()
-        .unwrap();
-    assert!(decoded.status.success());
-    assert_eq!(decoded.stdout.len() / 4, 14_400);
+    opus.sort();
+    let sources: Vec<_> = opus
+        .iter()
+        .map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.split_once(".").unwrap().1[10..].to_owned()
+        })
+        .collect();
+    assert_eq!(sources, ["mic-1.opus", "mic-2.opus", "playback.opus"]);
+    for path in &opus {
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len() / 4, 14_400);
+    }
     let _newlock = ambient_recorder::storage::Store::open(root)
         .unwrap()
         .lock()
@@ -163,8 +176,8 @@ fn controlled_capture_retries_preferences_encodes_drains_and_releases_all_owned_
 #[test]
 fn cancelled_or_invalid_start_does_not_open_storage_or_capture() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = Paths::new(dir.path().into(), None, None).unwrap();
-    let settings = Settings::defaults(&paths);
+    let paths = Paths::new(dir.path().into(), None, None);
+    let settings = Settings::defaults(&paths).unwrap();
     let output = settings.output.dir.clone();
     let token = CancellationToken::new();
     token.cancel();
@@ -180,7 +193,7 @@ fn cancelled_or_invalid_start_does_not_open_storage_or_capture() {
     invalid.output.bitrate = 0;
     assert!(run(&mut backend, RunConfig::new(invalid), None, &token).is_err());
     assert_eq!(backend.opens, 0);
-    let mut invalid = RunConfig::new(Settings::defaults(&paths));
+    let mut invalid = RunConfig::new(Settings::defaults(&paths).unwrap());
     invalid.timing = Timing {
         poll: Duration::ZERO,
         ..Timing::default()

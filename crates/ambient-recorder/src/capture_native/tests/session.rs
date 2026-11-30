@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) fn session(input: Input, host: u64, wall: chrono::DateTime<chrono::Utc>) -> Capture {
+    let channels = input.reader.channels;
     Capture {
         microphone: Device::new(0, "Controlled PCM", "controlled-pcm", false),
         tap: 0,
@@ -11,6 +12,7 @@ pub(super) fn session(input: Input, host: u64, wall: chrono::DateTime<chrono::Ut
         callback: Some(input.callback),
         reader: Some(input.reader),
         rate: 48_000.,
+        channels,
         clock: Clock::new(host, wall, 1.),
         calibrated: Instant::now(),
         closed: false,

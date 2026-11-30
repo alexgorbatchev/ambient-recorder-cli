@@ -182,3 +182,85 @@ fn invalid_fields_are_rejected_and_colored_failure_diagnostics_preserve_control_
         );
     }
 }
+
+fn lines(fields: serde_json::Value, agent: bool) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Writer::default();
+    let mut journal = Journal::new(
+        Arc::new(Store::open(dir.path()).unwrap()),
+        Some(Box::new(writer.clone())),
+        agent,
+        false,
+    );
+    let at = chrono::Local
+        .with_ymd_and_hms(2026, 10, 14, 12, 0, 0)
+        .unwrap()
+        + chrono::Duration::milliseconds(250);
+    let record = Record::new(at.with_timezone(&Utc), Level::Warn, "Event", fields).unwrap();
+    journal.event(record).unwrap();
+    journal.close().unwrap();
+    let console = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+    let daily = std::fs::read_to_string(dir.path().join("2026/10/14/log.nljson")).unwrap();
+    (console, daily)
+}
+
+#[test]
+fn console_text_folds_home_paths_while_daily_records_stay_absolute_and_ordered() {
+    let home = std::env::var("HOME").unwrap();
+    let fields = json!({
+        "path": format!("{home}/audio/x.opus"),
+        "source": "mic-1",
+        "acquired_at": "unchanged",
+        "error": format!("open {home}/audio: failed"),
+        "microphone_id": 7,
+        "dropped_frames": 12,
+        "log_error": null,
+        "clock_shift": "",
+    });
+    let offset = chrono::Local
+        .with_ymd_and_hms(2026, 10, 14, 12, 0, 0)
+        .unwrap()
+        .format("%:z")
+        .to_string();
+    let suffix = if offset == "+00:00" {
+        "Z".into()
+    } else {
+        offset.clone()
+    };
+    let (console, daily) = lines(fields.clone(), false);
+    assert_eq!(
+        console,
+        format!(
+            "2026-10-14 12:00:00.250 {} WRN Event file=~/audio/x.opus source=mic-1 error=\"open ~/audio: failed\" dropped_frames=12\n",
+            offset.replace(':', "")
+        )
+    );
+    let record = |home: &str| {
+        format!(
+            r#"{{"time":"2026-10-14T12:00:00.25{suffix}","level":"WARN","msg":"Event","path":"{home}/audio/x.opus","source":"mic-1","acquired_at":"unchanged","error":"open {home}/audio: failed","microphone_id":7,"dropped_frames":12,"log_error":null,"clock_shift":""}}"#
+        ) + "\n"
+    };
+    assert_eq!(daily, record(&home));
+    let (console, daily) = lines(fields, true);
+    assert_eq!(console, record("~"));
+    assert_eq!(daily, record(&home));
+}
+
+#[test]
+fn console_values_are_quoted_only_when_they_would_be_ambiguous() {
+    for (value, shown) in [
+        ("plain", "plain"),
+        ("a'b\\c", "a'b\\c"),
+        ("é’", "é’"),
+        ("two words", "\"two words\""),
+        ("a=b", "\"a=b\""),
+        ("say \"hi\"", "\"say \\\"hi\\\"\""),
+        ("no\u{a0}break", "\"no\\u00a0break\""),
+    ] {
+        let (console, _) = lines(json!({ "source": value }), false);
+        assert!(
+            console.ends_with(&format!(" source={shown}\n")),
+            "{console}"
+        );
+    }
+}

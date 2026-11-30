@@ -27,6 +27,18 @@ impl Device {
     }
 }
 
+fn fallback_order(a: &Device, b: &Device) -> std::cmp::Ordering {
+    b.default
+        .cmp(&a.default)
+        .then_with(|| a.uid.cmp(&b.uid))
+        .then_with(|| a.id.cmp(&b.id))
+}
+/// The inventory order: the system default, then stable UIDs and IDs.
+pub fn default_first(mut devices: Vec<Device>) -> Vec<Device> {
+    devices.sort_by(fallback_order);
+    devices
+}
+
 #[derive(Debug)]
 enum Matcher {
     Uid(String),
@@ -74,12 +86,7 @@ impl Preferences {
                     .any(|s| s.exclude && s.matches(device))
             })
             .collect();
-        eligible.sort_by(|a, b| {
-            b.default
-                .cmp(&a.default)
-                .then_with(|| a.uid.cmp(&b.uid))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        eligible.sort_by(|a, b| fallback_order(a, b));
         let mut result = Vec::with_capacity(eligible.len());
         for selector in self.selectors.iter().filter(|s| !s.exclude) {
             for device in &eligible {

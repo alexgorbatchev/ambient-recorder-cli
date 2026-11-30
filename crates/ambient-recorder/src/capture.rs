@@ -23,8 +23,11 @@ pub struct Acquired {
 }
 pub trait Session {
     fn sample_rate(&self) -> f64;
+    /// Every microphone input followed by the mono playback tap.
+    fn channels(&self) -> usize;
     fn microphone(&self) -> &crate::microphone::Device;
     fn aggregate_id(&self) -> u32;
+    /// Copy interleaved source channels; the buffer needs `MAX_FRAMES * channels`.
     fn read(&mut self, pcm: &mut [f32]) -> Result<Option<Acquired>>;
     fn changed(&self) -> bool;
     fn dropped(&self) -> u64;
@@ -77,7 +80,7 @@ pub struct Chunk {
 }
 
 struct Block {
-    pcm: Box<[f32; MAX_FRAMES]>,
+    pcm: Box<[f32]>,
     chunk: Chunk,
 }
 
@@ -95,6 +98,7 @@ pub struct Mixer {
 }
 
 pub struct Reader {
+    channels: usize,
     free: Producer<Block>,
     ready: Consumer<Block>,
     pending: Option<Block>,
@@ -108,10 +112,7 @@ pub fn queue(channels: usize) -> (Mixer, Reader) {
     let (ready_tx, ready_rx) = RingBuffer::new(QUEUE_BLOCKS);
     for _ in 0..QUEUE_BLOCKS {
         let block = Block {
-            pcm: vec![0.; MAX_FRAMES]
-                .into_boxed_slice()
-                .try_into()
-                .expect("fixed block length"),
+            pcm: vec![0.; MAX_FRAMES * channels].into_boxed_slice(),
             chunk: Chunk {
                 frames: 0,
                 timestamp: Timestamp::default(),
@@ -128,6 +129,7 @@ pub fn queue(channels: usize) -> (Mixer, Reader) {
             health: health.clone(),
         },
         Reader {
+            channels,
             free: free_tx,
             ready: ready_rx,
             pending: None,
@@ -145,23 +147,23 @@ impl Mixer {
         if self.health.changed.load(Ordering::Acquire) {
             return false;
         }
-        let frames = buffers.first().map_or(0, |b| b.frames);
+        let mut frames = 0;
         let mut channels = 0usize;
-        let valid = !buffers.is_empty()
-            && buffers.len() <= MAX_STREAMS
-            && frames <= MAX_FRAMES
-            && buffers.iter().all(|b| {
+        let valid = buffers.len() <= MAX_STREAMS
+            && buffers.iter().filter(|b| b.channels > 0).all(|b| {
+                let first = channels == 0;
                 channels = channels.saturating_add(b.channels);
-                b.channels > 0
-                    && b.frames == frames
+                let consistent = first || b.frames == frames;
+                frames = b.frames;
+                consistent
+                    && b.frames <= MAX_FRAMES
+                    && channels <= self.channels
                     && b.samples.is_none_or(|pcm| {
                         b.frames
                             .checked_mul(b.channels)
                             .is_some_and(|count| pcm.len() == count)
                     })
-            })
-            && channels == self.channels
-            && channels > 0;
+            });
         if !valid {
             self.mark_changed();
             return false;
@@ -169,26 +171,31 @@ impl Mixer {
         if frames == 0 {
             return true;
         }
+        if channels != self.channels {
+            self.mark_changed();
+            return false;
+        }
         let Ok(mut block) = self.free.pop() else {
             self.health
                 .dropped
                 .fetch_add(frames as u64, Ordering::Relaxed);
             return false;
         };
-        block.pcm[..frames].fill(0.);
-        for buffer in buffers {
-            if let Some(samples) = buffer.samples {
-                for (frame, mixed) in block.pcm[..frames].iter_mut().enumerate() {
-                    for sample in &samples[frame * buffer.channels..(frame + 1) * buffer.channels] {
-                        if sample.is_finite() {
-                            *mixed += *sample / channels as f32;
-                        }
-                    }
+        let mut first = 0;
+        for buffer in buffers.iter().filter(|b| b.channels > 0) {
+            for frame in 0..frames {
+                for channel in 0..buffer.channels {
+                    let sample = buffer
+                        .samples
+                        .map_or(0., |pcm| pcm[frame * buffer.channels + channel]);
+                    block.pcm[frame * channels + first + channel] = if sample.is_finite() {
+                        sample.clamp(-1., 1.)
+                    } else {
+                        0.
+                    };
                 }
             }
-        }
-        for sample in &mut block.pcm[..frames] {
-            *sample = sample.clamp(-1., 1.);
+            first += buffer.channels;
         }
         block.chunk = Chunk { frames, timestamp };
         // Both rings share exactly QUEUE_BLOCKS blocks: obtaining a free block
@@ -213,11 +220,12 @@ impl Reader {
         let Some(block) = self.pending.as_ref() else {
             return Ok(None);
         };
-        if pcm.len() < block.chunk.frames {
+        let samples = block.chunk.frames * self.channels;
+        if pcm.len() < samples {
             return Err(Error::Invalid("audio read buffer is too small".into()));
         }
         let block = self.pending.take().expect("pending block inspected above");
-        pcm[..block.chunk.frames].copy_from_slice(&block.pcm[..block.chunk.frames]);
+        pcm[..samples].copy_from_slice(&block.pcm[..samples]);
         let chunk = block.chunk;
         assert!(self.free.push(block).is_ok());
         Ok(Some(chunk))

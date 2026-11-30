@@ -10,7 +10,7 @@ pub(super) fn write(shell: &str, no_descriptions: bool, out: &mut dyn Write) -> 
         "zsh" => Shell::Zsh,
         _ => unreachable!("parsed completion shell"),
     };
-    let mut command = crate::cli::command(Mode::Human);
+    let mut command = crate::cli::command(Mode::Agent);
     if no_descriptions {
         strip(&mut command);
     }

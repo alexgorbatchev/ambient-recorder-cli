@@ -59,14 +59,17 @@ fn offline_metadata_validates_all_help_paths_and_verbatim_skill() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(skill, cli::SKILL.as_bytes());
+        assert_eq!(
+            String::from_utf8(skill).unwrap(),
+            "Install the ambient-recorder skill using the Skills CLI:\n\n  npx skills add alexgorbatchev/ambient-recorder-cli --skill ambient-recorder\n\nSkill:\n\n  https://github.com/alexgorbatchev/ambient-recorder-cli/tree/main/skills/ambient-recorder\n"
+        );
         let mut out = Vec::new();
         assert!(
             prepare(["ambient-recorder", "--version"], mode, &mut out)
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(out, b"0.1.0\n");
+        assert_eq!(out, b"1.6.0\n");
         for args in [
             vec!["ambient-recorder", "skill", "extra"],
             vec!["ambient-recorder", "recording", "start", "extra"],
@@ -75,14 +78,7 @@ fn offline_metadata_validates_all_help_paths_and_verbatim_skill() {
                 "recording",
                 "start",
                 "--bitrate",
-                "5999",
-            ],
-            vec![
-                "ambient-recorder",
-                "recording",
-                "start",
-                "--complexity",
-                "11",
+                "many",
             ],
             vec![
                 "ambient-recorder",
@@ -104,8 +100,12 @@ fn offline_metadata_validates_all_help_paths_and_verbatim_skill() {
 fn skill_documents_the_built_command_tree() {
     let missing = cli_command_kit::skill_omissions(
         &cli::command(Mode::Agent),
-        &cli::help_options(),
-        cli::SKILL,
+        &cli::help_options(Mode::Agent),
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/skills/ambient-recorder/SKILL.md"
+        ))
+        .unwrap(),
     );
     assert!(missing.is_empty(), "{missing:?}");
 }
@@ -236,4 +236,119 @@ fn skill_install_help_and_existing_completion_work() {
             .unwrap()
             .contains("complete ")
     );
+}
+
+/// The executable with no inherited environment except coverage collection.
+fn bare(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ambient-recorder"));
+    command.args(args).env_clear();
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    command
+}
+fn isolated(home: &std::path::Path, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+    bare(args)
+        .env("HOME", home)
+        .envs(env.iter().copied())
+        .current_dir(home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn repeated_flags_and_range_errors_follow_settings_validation() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = isolated(home.path(), &[], args);
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    std::fs::write(home.path().join("last.toml"), "output.dir = '/last'").unwrap();
+    assert_eq!(
+        run(&[
+            "--config",
+            "missing.toml",
+            "--config",
+            "last.toml",
+            "recording",
+            "print-dir"
+        ]),
+        (Some(0), "/last\n".into())
+    );
+    let (code, text) = run(&[
+        "recording",
+        "print-file",
+        "--output",
+        "/a",
+        "--output",
+        "/missing-b",
+    ]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        text,
+        "[ERROR] inspect recording in \"/missing-b\": no recording files are currently open\n"
+    );
+    for flags in [
+        ["--bitrate", "5999"],
+        ["--bitrate", "-1"],
+        ["--complexity", "11"],
+        ["--output", ""],
+    ] {
+        let (code, text) = run(&["recording", "start", flags[0], flags[1]]);
+        assert_eq!(code, Some(1));
+        assert!(
+            text.starts_with("[ERROR] output.dir is required; output.bitrate must be 6000..128000"),
+            "{text}"
+        );
+    }
+    let (code, text) = run(&["recording", "start", "--sync-interval", "-5s"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        text.contains("must be a positive duration: \"-5s\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn unusable_locations_fail_only_the_commands_that_need_them() {
+    let home = tempfile::tempdir().unwrap();
+    let text = |out: std::process::Output| String::from_utf8(out.stderr).unwrap();
+    let out = isolated(
+        home.path(),
+        &[("XDG_DATA_HOME", "relative")],
+        &["config", "print-file"],
+    );
+    assert!(text(out).contains("inspect configuration \"~/.config/ambient-recorder/config.toml\""));
+    let out = isolated(
+        home.path(),
+        &[("XDG_DATA_HOME", "relative")],
+        &["recording", "print-dir"],
+    );
+    assert_eq!(
+        text(out),
+        "[ERROR] XDG_DATA_HOME must be an absolute path: \"relative\"\n"
+    );
+    for args in [["service", "status"], ["recording", "print-dir"]] {
+        let out = bare(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(out).contains("$HOME is not defined"));
+    }
+}
+
+#[test]
+fn human_help_lists_domain_commands_and_agent_help_lists_everything() {
+    let help = |mode| {
+        let mut out = Vec::new();
+        prepare(["ambient-recorder", "--help"], mode, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let human = help(Mode::Human);
+    assert!(human.contains("print-file") && human.contains("uninstall"));
+    for generated in ["completion", "skill"] {
+        assert!(!human.contains(generated), "{human}");
+        assert!(help(Mode::Agent).contains(generated));
+    }
 }

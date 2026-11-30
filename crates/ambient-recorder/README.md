@@ -1,10 +1,10 @@
-`ambient-recorder` records local microphone and system playback as hourly mono Ogg Opus files, for applications that need private ambient audio and supervised recording.
+`ambient-recorder` records local microphone channels and system playback as hourly mono Ogg Opus files, for applications that need private ambient audio and supervised recording.
 
 # What It Does
 
 - **Local audio**: Captures microphone and system playback on macOS 14.2 or later.
 - **Hourly recordings**: Rotates files at local hour boundaries and distinguishes repeated daylight-saving hours.
-- **Device recovery**: Applies microphone preferences and exclusions, retries failures, and preserves the current encoder during device switches.
+- **Device recovery**: Applies microphone preferences and exclusions, retries failures, and preserves open files during device switches.
 - **Private supervision**: Maintains locked current-file identity, daily diagnostics, and a private Unix HTTP service endpoint.
 - **Login service**: Generates and manages a per-user launchd agent with graceful restart.
 
@@ -17,7 +17,7 @@
 
 # How it Really Works
 
-- Recordings contain one 48 kHz mono stream. Defaults are 32,000 bit/s, complexity 2, and a five-second synchronization interval.
+- Each microphone channel and computer playback has its own 48 kHz mono file. Defaults are 32,000 bit/s, complexity 2, and a five-second synchronization interval.
 - Files live under `YYYY/MM/DD/` and carry nanosecond timestamps. Directories are created with mode 0700 and files with mode 0600. An active-recorder lock rejects concurrent writers.
 - Acquisition timestamps drive file rotation. Input gaps and wall-clock corrections remain observable; the library does not fill downtime or promise gapless capture.
 - A stalled input requires an empty capture read. Slow file or diagnostic writes do not classify a successfully producing microphone as stalled.
@@ -33,7 +33,7 @@
 
 # Installation
 
-This unpublished implementation crate belongs to the `ambient-recorder-cli` repository. From a consumer beside that repository:
+This implementation crate belongs to the `ambient-recorder-cli` repository. From a consumer beside that repository:
 
 ```sh
 cargo add ambient-recorder --path ../ambient-recorder-cli/crates/ambient-recorder
@@ -63,7 +63,9 @@ fn main() -> ambient_recorder::Result<()> {
 | `microphone::Preferences` | Order devices by case-sensitive name patterns, exact UID, exclusions and default input |
 | `capture::Native` | Enumerate and capture native devices; returns `UnsupportedPlatform` outside macOS |
 | `recording::run` | Own the capture/retry/storage lifecycle until cancellation or a fatal error |
-| `recording::Sink`, `recording::Source` | Rotate acquired audio and resample supplied PCM |
+| `recording::Tracks`, `recording::Source` | Rotate synchronized source files and resample interleaved channels |
+| `recording::Commands` | Run a configured program for each finalized file |
+| `display` | Fold home paths and format diagnostic text |
 | `storage::Store` | Create private files, acquire recorder ownership and inspect current-file identity |
 | `service_info::Server`, `service_info::query` | Publish and read live process identity over a private Unix socket |
 | `launchd::Agent` | Generate, install, inspect and manage an explicitly selected per-user service |
@@ -73,6 +75,7 @@ fn main() -> ambient_recorder::Result<()> {
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
 | `input.microphones` | `["*"]` | Ordered name/UID preferences; `!` excludes matching inputs globally |
+| `output.on_close_command` | `[]` | Executable and literal arguments run for each finalized source file |
 | `output.dir` | `$XDG_DATA_HOME/ambient-recorder`, falling back to `~/.local/share/ambient-recorder` | Recording and diagnostic directory |
 | `output.bitrate` | `32000` | Encoder bitrate, 6000–128000 |
 | `output.complexity` | `2` | Encoder effort, 0–10 |

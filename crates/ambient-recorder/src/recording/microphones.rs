@@ -75,7 +75,7 @@ impl Runner<'_> {
             .insert(key(device), Instant::now() + self.config.timing.cooldown);
         let mut fields = device_fields(device);
         fields["error"] = json!(error.to_string());
-        fields["retry_in"] = json!(format!("{:?}", self.config.timing.cooldown));
+        fields["retry_in"] = json!(crate::display::duration(self.config.timing.cooldown));
         self.log(
             Level::Warn,
             "Microphone capture failed; trying next preference",

@@ -56,10 +56,10 @@ impl Agent {
                             } else {
                                 live.config_path
                             },
-                            current: if live.current_file.is_empty() {
-                                "none".into()
-                            } else {
-                                live.current_file
+                            current: match live.current_files {
+                                None => status.paths.current,
+                                Some(files) if files.is_empty() => "none".into(),
+                                Some(files) => files.join("\n"),
                             },
                             source: "live".into(),
                         };

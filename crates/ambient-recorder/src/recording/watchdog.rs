@@ -58,7 +58,8 @@ impl Watchdog {
             move || {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "ERR: Recorder blocked for {timeout:?}; exiting for supervisor restart"
+                    "ERR: Recorder blocked for {}; exiting for supervisor restart",
+                    crate::display::duration(timeout)
                 );
             },
             |code| std::process::exit(code),

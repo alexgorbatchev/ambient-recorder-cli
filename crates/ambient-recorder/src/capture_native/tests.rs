@@ -84,9 +84,9 @@ fn callback_transports_pcm_timestamps_and_null_input_silence() {
     };
     // The list points into the owned, live values array.
     unsafe { input.deliver(&mut list, &mut time) };
-    let mut pcm = [0.; 2];
+    let mut pcm = [0.; 4];
     let chunk = input.reader.read(&mut pcm).unwrap().unwrap();
-    assert_eq!(pcm, [0.5, -0.75]);
+    assert_eq!(pcm, values);
     assert_eq!(chunk.frames, 2);
     assert_eq!(chunk.timestamp.host_time, Some(1234));
     assert_eq!(chunk.timestamp.sample_time, Some(56.0));
@@ -98,25 +98,41 @@ fn callback_transports_pcm_timestamps_and_null_input_silence() {
     // A null Core Audio buffer represents silence; its frame size is retained.
     unsafe { input.deliver(&mut list, &mut time) };
     let chunk = input.reader.read(&mut pcm).unwrap().unwrap();
-    assert_eq!(pcm, [0., 0.]);
+    assert_eq!(pcm, [0.; 4]);
     assert_eq!(chunk.frames, 2);
     assert_eq!(chunk.timestamp, Timestamp::default());
     assert!(!input.reader.changed());
 }
 
 #[test]
-fn callback_rejects_invalid_descriptors_before_reading_samples() {
-    for case in 0..6 {
+fn callback_ignores_empty_input_without_ending_capture() {
+    for case in 0..3 {
         let mut input = Input::new(1);
         let mut values = [0.25, 0.5];
         let mut list = samples(&mut values, 1);
         match case {
             0 => list.mNumberBuffers = 0,
-            1 => list.mNumberBuffers = (MAX_STREAMS + 1) as u32,
-            2 => list.mBuffers[0].mNumberChannels = 0,
-            3 => list.mBuffers[0].mDataByteSize = 3,
-            4 => list.mBuffers[0].mDataByteSize = ((MAX_FRAMES + 1) * 4) as u32,
-            5 => {
+            1 => list.mBuffers[0].mNumberChannels = 0,
+            _ => list.mBuffers[0].mDataByteSize = 0,
+        }
+        // The list still references the live values array.
+        unsafe { input.deliver(&mut list, &mut timestamp()) };
+        assert!(!input.reader.changed(), "case {case}");
+        assert!(input.reader.read(&mut [0.; 2]).unwrap().is_none());
+    }
+}
+
+#[test]
+fn callback_rejects_invalid_descriptors_before_reading_samples() {
+    for case in 0..4 {
+        let mut input = Input::new(1);
+        let mut values = [0.25, 0.5];
+        let mut list = samples(&mut values, 1);
+        match case {
+            0 => list.mNumberBuffers = (MAX_STREAMS + 1) as u32,
+            1 => list.mBuffers[0].mDataByteSize = 3,
+            2 => list.mBuffers[0].mDataByteSize = ((MAX_FRAMES + 1) * 4) as u32,
+            3 => {
                 list.mBuffers[0].mData = values.as_mut_ptr().cast::<u8>().wrapping_add(1).cast();
             }
             _ => unreachable!(),

@@ -127,3 +127,51 @@ fn invalid_native_property_reads_and_writes_preserve_operation_errors() {
         Err(Error::Invalid(message)) if message.contains("set property: OSStatus")
     ));
 }
+
+#[test]
+fn listeners_removed_with_their_device_do_not_fail_cleanup() {
+    let uid = NSUUID::new().UUIDString().to_string();
+    let mut description = entry(kAudioAggregateDeviceUIDKey, uid.clone().into());
+    description.insert(
+        key(kAudioAggregateDeviceNameKey),
+        format!("Ambient removed fixture {uid}").into(),
+    );
+    description.insert(key(kAudioAggregateDeviceIsPrivateKey), true.into());
+    // No subdevices or taps: this fixture has no audio source and never starts IO.
+    let description = dictionary(description).unwrap();
+    let mut capture = session::session(Input::new(1), 0, chrono::Utc::now());
+    let mut device = 0;
+    status(
+        unsafe { AudioHardwareCreateAggregateDevice(&description, NonNull::from(&mut device)) },
+        "create removed fixture",
+    )
+    .unwrap();
+    capture
+        .watch(
+            device,
+            kAudioDevicePropertyDeviceIsAlive,
+            kAudioObjectPropertyScopeGlobal,
+        )
+        .unwrap();
+    status(
+        unsafe { AudioHardwareDestroyAggregateDevice(device) },
+        "destroy removed fixture",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while scalar::<u32>(
+        device,
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+    )
+    .is_ok()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "fixture device did not disappear"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    capture.close().unwrap();
+    assert!(capture.callback.is_none());
+}

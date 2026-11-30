@@ -14,11 +14,11 @@ fn formatting_preserves_native_diagnostic_bytes_and_folds_every_valid_path_span(
     .unwrap();
     for mode in [Mode::Human, Mode::Agent] {
         let mut output = Vec::new();
-        microphones(&mut output, &[], mode, home).unwrap();
+        microphones(&mut output, &[], mode).unwrap();
         assert_eq!(output, b"No microphones available\n");
         let device = Device::new(2, "Plain input", "", false);
         output.clear();
-        microphones(&mut output, &[device], mode, home).unwrap();
+        microphones(&mut output, &[device], mode).unwrap();
         assert!(String::from_utf8_lossy(&output).contains("Plain input"));
         assert!(!String::from_utf8_lossy(&output).contains("Preference:"));
         for action in ["install", "start", "stop", "restart", "uninstall"] {

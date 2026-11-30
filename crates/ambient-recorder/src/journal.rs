@@ -1,12 +1,13 @@
 //! Daily durable diagnostics with bounded interrupted-record recovery.
-use crate::{Error, Result, storage::Store};
+use crate::{Error, Result, display, storage::Store};
 use base64::Engine;
-use chrono::{DateTime, Utc};
-use serde::Serialize;
+use chrono::{DateTime, Local, Utc};
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -21,6 +22,7 @@ pub enum Level {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Record {
+    #[serde(serialize_with = "local_time")]
     time: DateTime<Utc>,
     level: Level,
     msg: String,
@@ -57,6 +59,13 @@ impl Record {
     }
 }
 
+fn local_time<S: Serializer>(
+    time: &DateTime<Utc>,
+    output: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    output.serialize_str(&display::timestamp(&time.with_timezone(&Local)))
+}
+
 pub struct Journal {
     store: Arc<Store>,
     file: Option<File>,
@@ -64,6 +73,7 @@ pub struct Journal {
     console: Option<Box<dyn Write>>,
     agent: bool,
     color: bool,
+    home: PathBuf,
 }
 impl Journal {
     pub fn new(
@@ -79,6 +89,7 @@ impl Journal {
             console,
             agent,
             color,
+            home: display::home_dir(),
         }
     }
     fn record(&mut self, record: &Record) -> Result<()> {
@@ -157,9 +168,15 @@ impl Journal {
             let skip = !self.agent && result.is_ok() && record.msg == "Microphone available";
             if !skip {
                 let bytes = if self.agent {
+                    // Console text folds home paths; daily diagnostics stay absolute.
+                    for value in record.fields.values_mut() {
+                        if let Value::String(text) = value {
+                            *text = display::fold_text(text, &self.home);
+                        }
+                    }
                     encode_record(&record)
                 } else {
-                    Ok(human_record(&record, self.color).into_bytes())
+                    Ok(human_record(&record, self.color, &self.home).into_bytes())
                 };
                 if let (Some(console), Ok(bytes)) = (self.console.as_mut(), bytes) {
                     let _ = console.write_all(&bytes);
@@ -195,79 +212,79 @@ fn write_record(writer: &mut impl Write, record: &Record) -> Result<()> {
     writer.write_all(&encode_record(record)?)?;
     Ok(())
 }
-fn safe_text(text: &str, value: bool) -> String {
+/// Keep names and joined errors within their event.
+fn single_line(text: String) -> String {
     if text
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        || (value && (text.chars().any(char::is_whitespace) || text.contains(['"', '='])))
     {
-        serde_json::to_string(text)
-            .expect("string serializes")
-            .replace('\u{2028}', "\\u2028")
-            .replace('\u{2029}', "\\u2029")
+        display::quote(&text)
     } else {
-        text.into()
+        text
     }
 }
-fn human_record(record: &Record, color: bool) -> String {
-    let tag = match record.level {
-        Level::Debug => "DBG",
-        Level::Info => "INF",
-        Level::Warn => "WRN",
-        Level::Error => "ERR",
+fn field_text(text: String) -> String {
+    let quoted = text.is_empty()
+        || text.chars().any(|c| {
+            matches!(c, ' ' | '=' | '"' | char::REPLACEMENT_CHARACTER) || !display::printable(c)
+        });
+    if quoted { display::quote(&text) } else { text }
+}
+fn console_name(field: &str) -> Option<&str> {
+    Some(match field {
+        "microphone_name" => "microphone",
+        "microphone_transport" => "connection",
+        "previous_microphone_name" => "previous_microphone",
+        "output_directory" => "output",
+        "path" => "file",
+        "playback" | "error" | "log_error" | "source" | "retry_in" | "dropped_frames"
+        | "clock_shift" => field,
+        _ => return None,
+    })
+}
+fn human_record(record: &Record, color: bool, home: &Path) -> String {
+    use anstyle::{AnsiColor, Color, Effects, Style};
+    let styled = |text: String, style: Style| {
+        if color {
+            format!("{style}{text}{style:#}")
+        } else {
+            text
+        }
     };
-    let tag = if color {
-        use anstyle::{AnsiColor, Color, Style};
-        let foreground = match record.level {
-            Level::Debug => AnsiColor::Cyan,
-            Level::Info => AnsiColor::Green,
-            Level::Warn => AnsiColor::Yellow,
-            Level::Error => AnsiColor::Red,
-        };
-        let style = Style::new().fg_color(Some(Color::Ansi(foreground)));
-        format!("{style}{tag}{style:#}")
-    } else {
-        tag.into()
+    let faint = Style::new().effects(Effects::DIMMED);
+    let (tag, foreground) = match record.level {
+        Level::Debug => ("DBG", None),
+        Level::Info => ("INF", Some(AnsiColor::BrightGreen)),
+        Level::Warn => ("WRN", Some(AnsiColor::BrightYellow)),
+        Level::Error => ("ERR", Some(AnsiColor::BrightRed)),
     };
+    let time = record
+        .time
+        .with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M:%S%.3f %z");
     let mut line = format!(
-        "{} {tag} {}",
-        record
-            .time
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S%.3f %z"),
-        safe_text(&record.msg, false)
+        "{} {} {}",
+        styled(time.to_string(), faint),
+        styled(
+            tag.into(),
+            Style::new().fg_color(foreground.map(Color::Ansi))
+        ),
+        single_line(record.msg.clone())
     );
-    for (field, name) in [
-        ("microphone_name", "microphone"),
-        ("microphone_transport", "connection"),
-        ("previous_microphone_name", "previous_microphone"),
-        ("output_directory", "output"),
-        ("playback", "playback"),
-        ("path", "file"),
-        ("error", "error"),
-        ("log_error", "log_error"),
-        ("retry_in", "retry_in"),
-        ("dropped_frames", "dropped_frames"),
-        ("clock_shift", "clock_shift"),
-    ] {
-        let Some(value) = record
-            .fields
-            .get(field)
-            .filter(|v| !v.is_null() && v.as_str() != Some(""))
-        else {
+    for (field, value) in &record.fields {
+        let Some(name) = console_name(field) else {
             continue;
         };
-        let text = if field == "playback" && value == "system" {
-            "all applications".into()
-        } else {
-            value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned)
+        let value = match value {
+            Value::Null => continue,
+            Value::String(text) if text.is_empty() => continue,
+            Value::String(text) if field == "playback" && text == "system" => {
+                field_text("all applications".into())
+            }
+            Value::String(text) => field_text(single_line(display::fold_text(text, home))),
+            value => value.to_string(),
         };
-        line.push_str(&format!(
-            " {name}={}",
-            safe_text(&cli_command_kit::display_message(&text), true)
-        ));
+        line.push_str(&format!(" {}{value}", styled(format!("{name}="), faint)));
     }
     line.push('\n');
     line

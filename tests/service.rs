@@ -16,7 +16,7 @@ fn fixture(root: &Path, mode: Mode) -> App {
     let binary = root.join("recorder & audio");
     fs::write(&binary, "").unwrap();
     let mut app = App::new(
-        Paths::new(root.into(), None, None).unwrap(),
+        Paths::new(root.into(), None, None),
         root.into(),
         binary.clone(),
         mode,
@@ -53,10 +53,10 @@ async fn actual_service_dispatch_pins_paths_and_preserves_files_across_actions()
     let fields = value.as_dictionary().unwrap();
     assert_eq!(
         fields["ProgramArguments"].as_array().unwrap()[4].as_string(),
-        app.paths.output().to_str()
+        app.paths.output()?.to_str()
     );
     assert!(!root.join("calls").exists());
-    assert!(!app.paths.config().exists());
+    assert!(!app.paths.config()?.exists());
     app.mode = Mode::Human;
     out.clear();
     app.execute(
@@ -79,9 +79,9 @@ async fn actual_service_dispatch_pins_paths_and_preserves_files_across_actions()
     )
     .await?;
     assert!(String::from_utf8_lossy(&out).contains("service=install plist=\"~/service.plist\""));
-    assert!(app.paths.config().exists());
+    assert!(app.paths.config()?.exists());
     fs::write(
-        app.paths.config(),
+        app.paths.config()?,
         "invalid current TOML must not affect saved operations",
     )?;
     for action in [
@@ -110,8 +110,8 @@ async fn actual_service_dispatch_pins_paths_and_preserves_files_across_actions()
             );
         }
     }
-    assert!(app.paths.config().exists());
-    assert!(app.paths.output().exists());
+    assert!(app.paths.config()?.exists());
+    assert!(app.paths.output()?.exists());
     assert!(!app.service.as_ref().unwrap().plist.exists());
     assert!(
         app.execute(
@@ -151,7 +151,10 @@ async fn live_status_overrides_saved_parser_and_details_render_in_both_modes() -
             version: "running-7".into(),
             output_dir: temp.path().join("live audio").display().to_string(),
             config_path: String::new(),
-            current_file: temp.path().join("now.opus").display().to_string(),
+            current_files: Some(vec![
+                temp.path().join("now-mic-1.opus").display().to_string(),
+                temp.path().join("now-playback.opus").display().to_string(),
+            ]),
             microphone: Some("Fixture USB".into()),
         },
     )
@@ -169,6 +172,9 @@ async fn live_status_overrides_saved_parser_and_details_render_in_both_modes() -
     assert!(s.contains("Running service version"));
     assert!(s.contains("running-7"));
     assert!(s.contains("~/live audio"));
+    assert!(s.contains(
+        "Current recording files  ~/now-mic-1.opus\n                         ~/now-playback.opus\n"
+    ));
     assert!(s.ends_with("native details\n"));
     app.mode = Mode::Agent;
     out.clear();
@@ -182,6 +188,7 @@ async fn live_status_overrides_saved_parser_and_details_render_in_both_modes() -
     .await?;
     let s = String::from_utf8_lossy(&out);
     assert!(s.contains("paths_source=\"live\""));
+    assert!(s.contains(r#"current_files="~/now-mic-1.opus\n~/now-playback.opus" "#));
     assert!(!s.contains("native details"));
     server.close().await?;
     let mut value = plist::Value::from_file(&agent.plist)?;

@@ -85,6 +85,9 @@ impl Session for Input {
     fn sample_rate(&self) -> f64 {
         self.plan.rate
     }
+    fn channels(&self) -> usize {
+        2
+    }
     fn microphone(&self) -> &Device {
         &self.device
     }
@@ -105,7 +108,7 @@ impl Session for Input {
                 (n, 999.)
             }
         };
-        let valid = frames.min(pcm.len());
+        let valid = (frames * 2).min(pcm.len());
         pcm[..valid].fill(0.1);
         Ok(Some(Acquired {
             frames,
@@ -220,8 +223,8 @@ impl Backend for BackendFixture {
     }
 }
 fn config(root: &std::path::Path) -> RunConfig {
-    let paths = Paths::new(root.into(), None, None).unwrap();
-    let mut settings = Settings::defaults(&paths);
+    let paths = Paths::new(root.into(), None, None);
+    let mut settings = Settings::defaults(&paths).unwrap();
     settings.output.sync_interval = "1ms".into();
     let mut cfg = RunConfig::new(settings);
     cfg.agent = true;
@@ -317,6 +320,16 @@ fn inventory_disconnect_switches_device_and_clears_previous_cooldown() {
         assert!(text.contains(message));
     }
     assert!(!text.contains("Owned aggregate"));
+    let switch: serde_json::Value = text
+        .lines()
+        .find(|line| line.contains("preference switch"))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .unwrap();
+    assert_eq!(switch["previous_microphone_id"], 1);
+    assert_eq!(switch["previous_microphone_uid"], "one");
+    assert_eq!(switch["previous_microphone_name"], "First");
+    assert_eq!(switch["microphone_id"], 2);
+    assert_eq!(switch["microphone_uid"], "two");
 }
 
 #[test]
@@ -422,5 +435,123 @@ fn native_capture_is_explicitly_unsupported_outside_macos() {
             relative
         )
         .is_err()
+    );
+}
+
+fn events(log: &Log) -> Vec<serde_json::Value> {
+    messages(log)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn finalized_files_run_the_configured_command_before_shutdown_completes() {
+    for (script, message) in [
+        (
+            "case $1 in *playback*) sleep 2.5;; esac; test -s \"$1\"",
+            "Recording command completed",
+        ),
+        ("exit 4", "Recording command failed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let token = CancellationToken::new();
+        let mut backend = BackendFixture::new(
+            &token,
+            vec![Plan::new(vec![Read::Frames(480, 0.), Read::Cancel(0)])],
+        );
+        let mut cfg = config(dir.path());
+        cfg.settings.output.on_close_command = ["sh", "-c", script, "name", "{file}"]
+            .map(str::to_owned)
+            .into();
+        // Waiting beyond the watchdog interval is progress, not a stalled recorder.
+        assert!(cfg.timing.watchdog < Duration::from_millis(2500));
+        let log = Log::default();
+        run(&mut backend, cfg, Some(Box::new(log.clone())), &token).unwrap();
+        let events = events(&log);
+        let finished: Vec<_> = events.iter().filter(|e| e["msg"] == message).collect();
+        assert_eq!(finished.len(), 2, "{events:?}");
+        for (event, source) in finished.iter().zip(["-mic-1.opus", "-playback.opus"]) {
+            assert!(event["path"].as_str().unwrap().ends_with(source));
+            assert_eq!(event["error"].is_null(), message.ends_with("completed"));
+        }
+        assert_eq!(events.last().unwrap()["msg"], message);
+    }
+}
+
+#[test]
+fn diagnostics_name_sources_and_use_stable_field_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let mut backend = BackendFixture::new(
+        &token,
+        vec![Plan::new(vec![
+            Read::Frames(480, 0.),
+            Read::Frames(480, 500.),
+            Read::Cancel(0),
+        ])],
+    );
+    let mut cfg = config(dir.path());
+    cfg.settings.output.sync_interval = "90s".into();
+    let log = Log::default();
+    run(&mut backend, cfg, Some(Box::new(log.clone())), &token).unwrap();
+    let events = events(&log);
+    let find = |message: &str| {
+        events
+            .iter()
+            .filter(|event| event["msg"] == message)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find("Recorder started")[0]["sync_interval"], "1m30s");
+    let opened = find("Capture device opened")[0];
+    assert_eq!(opened["sample_rate"].to_string(), "48000");
+    assert_eq!(opened["playback"], "system");
+    let segments = find("Recording segment opened");
+    assert_eq!(
+        segments.iter().map(|e| &e["source"]).collect::<Vec<_>>(),
+        ["mic-1", "playback"]
+    );
+    assert_eq!(segments[0]["channels"], 1);
+    assert_eq!(segments[0]["acquired_at"], segments[1]["acquired_at"]);
+    let closed = find("Recording segment closed");
+    assert_eq!(closed[0]["input_frames"], 960);
+    assert!(closed[0]["error"].is_null());
+    let gap = find("Capture timeline discontinuity")[0];
+    assert_eq!(gap["sample_gap"].to_string(), "20");
+}
+
+#[test]
+fn wall_clock_shifts_and_retry_delays_use_duration_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let mut backend = BackendFixture::new(
+        &token,
+        vec![
+            Plan::new(vec![]),
+            Plan::new(vec![Read::Frames(48, 0.), Read::Cancel(0)]),
+        ],
+    );
+    let log = Log::default();
+    run(
+        &mut backend,
+        config(dir.path()),
+        Some(Box::new(log.clone())),
+        &token,
+    )
+    .unwrap();
+    let events = events(&log);
+    let shift = events
+        .iter()
+        .find(|e| e["msg"] == "Capture wall clock recalibrated")
+        .unwrap();
+    assert_eq!(shift["clock_shift"], "3s");
+    let failed = events
+        .iter()
+        .find(|e| e["msg"] == "Microphone capture failed; trying next preference")
+        .unwrap();
+    assert_eq!(failed["retry_in"], "10ms");
+    assert_eq!(
+        failed["error"],
+        "no capture frames received for five seconds"
     );
 }

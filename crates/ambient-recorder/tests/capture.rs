@@ -2,7 +2,7 @@ use ambient_recorder::capture::{Buffer, Clock, Timestamp, queue};
 use chrono::{TimeZone, Utc};
 
 #[test]
-fn realtime_queue_mixes_without_waiting_and_retains_acquisition_metadata() {
+fn realtime_queue_keeps_channels_separate_without_waiting_and_retains_acquisition_metadata() {
     let (mut mixer, mut reader) = queue(3);
     let mic = [0.6, -0.3];
     let playback = [0.3, 0., -0.6, 0.];
@@ -27,7 +27,7 @@ fn realtime_queue_mixes_without_waiting_and_retains_acquisition_metadata() {
     let chunk = reader.read(&mut pcm).unwrap().unwrap();
     assert_eq!(chunk.frames, 2);
     assert_eq!(chunk.timestamp, timestamp);
-    assert!((pcm[0] - 0.3).abs() < 0.00001 && (pcm[1] + 0.3).abs() < 0.00001);
+    assert_eq!(pcm[..6], [0.6, 0.3, 0., -0.3, -0.6, 0.]);
     assert!(reader.read(&mut pcm).unwrap().is_none());
     for _ in 0..258 {
         mixer.push(&buffers, timestamp);
@@ -47,12 +47,31 @@ fn realtime_queue_mixes_without_waiting_and_retains_acquisition_metadata() {
     ));
     assert!(reader.changed());
     assert!(!mixer.push(&buffers, timestamp));
+
+    let (mut mixer, mut reader) = queue(2);
+    let empty = Buffer {
+        channels: 0,
+        frames: 0,
+        samples: None,
+    };
+    assert!(mixer.push(&[], timestamp));
+    assert!(mixer.push(&[empty], timestamp));
+    let uneven = |frames| Buffer {
+        channels: 1,
+        frames,
+        samples: None,
+    };
+    assert!(mixer.push(&[uneven(0)], timestamp));
+    assert!(!reader.changed());
+    assert!(reader.read(&mut pcm).unwrap().is_none());
+    assert!(!mixer.push(&[uneven(2), uneven(1)], timestamp));
+    assert!(reader.changed());
 }
 
 #[test]
 fn nonfinite_clipping_null_buffers_capacity_and_wall_corrections() {
     let (mut mixer, mut reader) = queue(2);
-    let samples = [f32::NAN, f32::INFINITY, 4., 4.];
+    let samples = [f32::NAN, f32::INFINITY, 4., -4.];
     assert!(mixer.push(
         &[Buffer {
             channels: 2,
@@ -61,10 +80,10 @@ fn nonfinite_clipping_null_buffers_capacity_and_wall_corrections() {
         }],
         Timestamp::default()
     ));
-    assert!(reader.read(&mut [0.; 1]).is_err());
-    let mut pcm = [0.; 2];
+    assert!(reader.read(&mut [0.; 3]).is_err());
+    let mut pcm = [0.; 4];
     reader.read(&mut pcm).unwrap().unwrap();
-    assert_eq!(pcm, [0., 1.]);
+    assert_eq!(pcm, [0., 0., 1., -1.]);
     assert!(mixer.push(
         &[Buffer {
             channels: 2,
@@ -74,7 +93,7 @@ fn nonfinite_clipping_null_buffers_capacity_and_wall_corrections() {
         Timestamp::default()
     ));
     reader.read(&mut pcm).unwrap().unwrap();
-    assert_eq!(pcm, [0., 0.]);
+    assert_eq!(pcm, [0.; 4]);
     let wall = Utc.with_ymd_and_hms(2026, 10, 14, 0, 0, 0).unwrap();
     let mut clock = Clock::new(1_000_000_000, wall, 1.);
     assert_eq!(

@@ -215,7 +215,7 @@ pub(super) fn describe(id: u32, default: u32) -> Device {
         name: text(id, kAudioObjectPropertyName),
         uid: text(id, kAudioDevicePropertyDeviceUID),
         manufacturer: text(id, kAudioObjectPropertyManufacturer),
-        model: text(id, kAudioDevicePropertyModelUID),
+        model: text(id, kAudioObjectPropertyModelName),
         transport: transport(
             scalar(
                 id,
@@ -253,7 +253,7 @@ pub(super) fn microphones() -> Result<Vec<Device>> {
             out.push(describe(id, default));
         }
     }
-    Ok(out)
+    Ok(crate::microphone::default_first(out))
 }
 pub(super) fn configure(id: u32, expected_channels: usize, rate: f64) -> Result<Vec<u32>> {
     use objc2_core_audio_types::*;
@@ -280,14 +280,16 @@ pub(super) fn configure(id: u32, expected_channels: usize, rate: f64) -> Result<
         } else {
             4 * format.mChannelsPerFrame
         };
-        let flags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | noninterleaved;
-        if format.mFormatID != kAudioFormatLinearPCM
-            || format.mFormatFlags != flags
-            || format.mBitsPerChannel != 32
-            || format.mBytesPerFrame != stride
-            || format.mFramesPerPacket != 1
-            || format.mBytesPerPacket != stride
-        {
+        let required = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+        let flags = required | noninterleaved;
+        let native = |format: &AudioStreamBasicDescription| {
+            format.mFormatID == kAudioFormatLinearPCM
+                && format.mFormatFlags & (required | kAudioFormatFlagIsBigEndian) == required
+                && format.mBitsPerChannel == 32
+                && format.mBytesPerFrame == stride
+                && format.mFramesPerPacket == 1
+        };
+        if !native(&format) {
             let mut addr = address(
                 kAudioStreamPropertyVirtualFormat,
                 kAudioObjectPropertyScopeGlobal,
@@ -327,14 +329,7 @@ pub(super) fn configure(id: u32, expected_channels: usize, rate: f64) -> Result<
                 kAudioObjectPropertyScopeGlobal,
             )?;
         }
-        if format.mFormatID != kAudioFormatLinearPCM
-            || format.mFormatFlags != flags
-            || format.mBitsPerChannel != 32
-            || format.mBytesPerFrame != stride
-            || format.mFramesPerPacket != 1
-            || format.mBytesPerPacket != stride
-            || format.mChannelsPerFrame == 0
-        {
+        if !native(&format) {
             return Err(Error::Invalid(
                 "aggregate rejected native float PCM format".into(),
             ));

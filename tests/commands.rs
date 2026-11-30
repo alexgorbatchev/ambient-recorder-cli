@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_path_queries_preserve_existing_bytes_and_output_overrides() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let paths = Paths::new(temp.path().to_owned(), None, None)?;
+    let paths = Paths::new(temp.path().to_owned(), None, None);
     let mut app = App::new(
         paths.clone(),
         temp.path().to_owned(),
@@ -41,7 +41,7 @@ async fn config_path_queries_preserve_existing_bytes_and_output_overrides() -> R
         "config=~/.config/ambient-recorder/config.toml\n"
     );
     out.clear();
-    std::fs::write(paths.config(), "invalid TOML kept verbatim")?;
+    std::fs::write(paths.config()?, "invalid TOML kept verbatim")?;
     app.execute(
         ["ambient-recorder", "config", "print-file"],
         &mut out,
@@ -64,7 +64,7 @@ async fn config_path_queries_preserve_existing_bytes_and_output_overrides() -> R
         .is_err()
     );
     assert_eq!(
-        std::fs::read_to_string(paths.config())?,
+        std::fs::read_to_string(paths.config()?)?,
         "invalid TOML kept verbatim"
     );
     assert!(
@@ -78,7 +78,7 @@ async fn config_path_queries_preserve_existing_bytes_and_output_overrides() -> R
         .await
         .is_err()
     );
-    std::fs::remove_file(paths.config())?;
+    std::fs::remove_file(paths.config()?)?;
     app.execute(
         ["ambient-recorder", "recording", "print-dir"],
         &mut out,
@@ -109,7 +109,7 @@ async fn explicit_paths_remain_read_only_and_output_failures_preserve_completed_
     }
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let paths = Paths::new(root.into(), None, None)?;
+    let paths = Paths::new(root.into(), None, None);
     let token = CancellationToken::new();
     let mut app = App::new(paths, root.into(), root.join("recorder"), Mode::Human);
     let config = root.join("custom.toml");

@@ -85,7 +85,7 @@ async fn status_uses_live_identity_only_when_loaded_and_saved_arguments_otherwis
         version: "running-7".into(),
         output_dir: "/live/audio".into(),
         config_path: String::new(),
-        current_file: String::new(),
+        current_files: Some(Vec::new()),
         microphone: Some(String::new()),
     };
     let mut server = Server::listen(&socket_path(&a.plist), info).await?;
@@ -178,7 +178,7 @@ async fn failed_install_preserves_configuration_and_invalid_saved_metadata_is_re
     fs::write(&a.control, "#!/bin/sh\nexit 8\n")?;
     let error = a.install(&settings(temp.path()), &token).await.unwrap_err();
     assert!(
-        matches!(error, Error::Multiple(ref errors) if errors.iter().any(|e| matches!(e, Error::Command { status, .. } if status.code()==Some(8))))
+        matches!(error, Error::Context { ref context, ref source } if context.starts_with("service file saved at ") && matches!(**source, Error::Command { status, .. } if status.code()==Some(8)))
     );
     assert!(a.installed()?);
     let original = fs::read(&a.plist)?;
@@ -235,7 +235,7 @@ async fn live_partial_identity_retains_saved_paths_and_descendant_output_has_a_d
             version: "live-partial".into(),
             output_dir: String::new(),
             config_path: String::new(),
-            current_file: String::new(),
+            current_files: Some(Vec::new()),
             microphone: None,
         },
     )
@@ -394,5 +394,133 @@ async fn status_rejects_malformed_saved_arguments_before_calling_the_resolver() 
             .lines()
             .all(|line| line == "print gui/501/test.ambient")
     );
+    Ok(())
+}
+
+/// A plist saved by an earlier release, in the native writer's format.
+fn saved(binary: &str, socket: &Path, output: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>AMBIENT_RECORDER_SERVICE_SOCKET</key>
+		<string>{}</string>
+		<key>DEEPGRAM_API_KEY</key>
+		<string>kept</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>test.ambient</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{binary}</string>
+		<string>recording</string>
+		<string>start</string>
+		<string>--output</string>
+		<string>{output}</string>
+		<string>--config</string>
+		<string>/settings/config.toml</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>{output}/supervisor.stderr.log</string>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+</dict>
+</plist>
+"#,
+        socket.display()
+    )
+}
+
+#[tokio::test]
+async fn in_place_upgrade_keeps_the_saved_service_and_refreshes_a_moved_executable() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let a = fixture(temp.path());
+    let token = CancellationToken::new();
+    let binary = a.binary.display().to_string().replace('&', "&amp;");
+    let current = saved(&binary, &socket_path(&a.plist), "/recordings");
+    fs::write(&a.plist, &current)?;
+    // The same path needs no rewrite, so a running recording is not interrupted.
+    assert!(!a.refresh(&token).await?);
+    assert_eq!(fs::read_to_string(&a.plist)?, current);
+    for stale in [
+        saved(
+            "/old/ambient-recorder",
+            &socket_path(&a.plist),
+            "/recordings",
+        ),
+        saved(&binary, Path::new("/old/recorder.sock"), "/recordings"),
+    ] {
+        fs::write(&a.plist, stale)?;
+        assert!(a.refresh(&token).await?);
+        assert_eq!(fs::read_to_string(&a.plist)?, current);
+        assert_eq!(fs::metadata(&a.plist)?.permissions().mode() & 0o777, 0o600);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_files_list_keys_in_order_and_report_unreported_live_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let a = fixture(temp.path());
+    let token = CancellationToken::new();
+    let install = settings(temp.path());
+    a.install(&install, &token).await?;
+    let text = fs::read_to_string(&a.plist)?;
+    assert!(text.ends_with("</plist>\n"));
+    let keys: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("\t<key>"))
+        .collect();
+    assert!(keys.is_sorted(), "{keys:?}");
+    let error = a.install(&install, &token).await.unwrap_err().to_string();
+    assert!(error.starts_with("service already installed; use service restart"));
+    let mut server = Server::listen(
+        &socket_path(&a.plist),
+        Info {
+            version: "1.5.1".into(),
+            output_dir: "/audio".into(),
+            current_files: None,
+            microphone: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let resolve = |_: &[String]| Err(Error::Invalid("saved arguments are not needed".into()));
+    let status = a.status(&token, &resolve).await?;
+    assert_eq!(status.paths.current, "unavailable");
+    assert_eq!(status.microphone, "unavailable");
+    server
+        .state()
+        .set_current_files(vec!["/audio/a".into(), "/audio/b".into()]);
+    let status = a.status(&token, &resolve).await?;
+    assert_eq!(status.paths.current, "/audio/a\n/audio/b");
+    server.close().await
+}
+
+#[tokio::test]
+async fn service_errors_name_the_failed_command_and_its_exit_status() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let a = fixture(temp.path());
+    let token = CancellationToken::new();
+    for (script, ending) in [
+        ("echo denied >&2; exit 7", "denied: exit status 7"),
+        ("kill -KILL $$", ": signal: killed"),
+        ("kill -TERM $$", ": signal: terminated"),
+        ("kill -HUP $$", ": signal: 1"),
+    ] {
+        fs::write(&a.control, format!("#!/bin/sh\n{script}\n"))?;
+        let error = a.loaded(&token).await.unwrap_err().to_string();
+        assert!(error.starts_with("launchctl print gui/501/test.ambient: "));
+        assert!(error.ends_with(ending), "{error}");
+    }
     Ok(())
 }

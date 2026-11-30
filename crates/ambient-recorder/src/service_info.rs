@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Context, Error, Result};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -24,13 +24,15 @@ use tokio_util::sync::CancellationToken;
 
 pub const ENVIRONMENT: &str = "AMBIENT_RECORDER_SERVICE_SOCKET";
 const TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_IDENTITY_SIZE: usize = 1 << 20;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Info {
     pub version: String,
     pub output_dir: String,
     pub config_path: String,
-    pub current_file: String,
+    /// `None` when the process has not reported its open files.
+    pub current_files: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub microphone: Option<String>,
 }
@@ -48,11 +50,11 @@ impl State {
     pub fn snapshot(&self) -> Info {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    pub fn set_current_file(&self, path: impl Into<String>) {
+    pub fn set_current_files(&self, paths: Vec<String>) {
         self.0
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .current_file = path.into();
+            .current_files = Some(paths);
     }
     pub fn set_microphone(&self, name: impl Into<String>) {
         self.0.write().unwrap_or_else(|e| e.into_inner()).microphone = Some(name.into());
@@ -88,7 +90,7 @@ impl Server {
         if info.version.is_empty() {
             return Err(Error::Invalid("service version is empty".into()));
         }
-        let path = std::path::absolute(path)?;
+        let path = crate::config::absolute(path)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
         let lock = OpenOptions::new()
@@ -97,9 +99,11 @@ impl Server {
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(PathBuf::from(lock_path))?;
+            .open(PathBuf::from(lock_path))
+            .context("open service identity lock")?;
         lock.try_lock()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))
+            .context("lock service identity")?;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
             Ok(_) => {
@@ -110,7 +114,7 @@ impl Server {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let listener = UnixListener::bind(&path)?;
+        let listener = UnixListener::bind(&path).context("listen for service identity")?;
         let meta = fs::symlink_metadata(&path)?;
         let endpoint = Endpoint {
             path: path.clone(),
@@ -227,8 +231,8 @@ pub async fn query(path: &Path, token: &CancellationToken) -> Result<Info> {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > 4096 - bytes.len() {
-                return Err(Error::Invalid("service identity exceeds 4096 bytes".into()));
+            if chunk.len() > MAX_IDENTITY_SIZE - bytes.len() {
+                return Err(Error::Invalid("service identity exceeds 1 MiB".into()));
             }
             bytes.extend_from_slice(&chunk);
         }
